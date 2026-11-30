@@ -23,7 +23,12 @@ export function wazuhAgentInstalledCheckCommand() {
   return "dpkg-query -W -f='${Status}' wazuh-agent 2>/dev/null | grep -qx 'install ok installed'";
 }
 
-/** Finish a half-configured crowdsec package without starting it, so apt can install other packages. */
+/**
+ * Finish a half-configured crowdsec package without starting it, so apt can install other packages.
+ * Start is suppressed with policy-rc.d (exit 101), which deb-systemd-invoke honours. The unit is
+ * NOT masked: CrowdSec 1.8.x postinst runs `systemctl enable`, which fails on a masked unit.
+ * A mask left by older hdc runs is removed first.
+ */
 export function finishHalfConfiguredCrowdsecCommand() {
   return [
     "STATUS=$(dpkg-query -W -f='${Status}' crowdsec 2>/dev/null || true)",
@@ -36,10 +41,10 @@ export function finishHalfConfiguredCrowdsecCommand() {
     '      chmod 755 "$POLICY"',
     "      CREATED=1",
     "    fi",
-    "    systemctl mask --runtime crowdsec.service 2>/dev/null || true",
-    "    dpkg --configure crowdsec",
-    "    cfg_rc=$?",
     "    systemctl unmask --runtime crowdsec.service 2>/dev/null || true",
+    "    systemctl unmask crowdsec.service 2>/dev/null || true",
+    "    cfg_rc=0",
+    "    dpkg --configure crowdsec || cfg_rc=$?",
     '    if [ "$CREATED" = 1 ]; then rm -f "$POLICY"; fi',
     '    if [ "$cfg_rc" -ne 0 ]; then exit "$cfg_rc"; fi',
     "    ;;",
