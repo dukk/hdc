@@ -34,6 +34,19 @@ function serviceIdsForSystem(repoRoot, systemId) {
     .filter(Boolean);
 }
 
+/** Inventory service id of the central CrowdSec LAPI (operations/inventory/services/crowdsec.json). */
+export const CROWDSEC_LAPI_SERVICE_ID = "crowdsec";
+
+/**
+ * True when the system hosts the CrowdSec LAPI service itself (e.g. crowdsec-a).
+ * That host is managed by the crowdsec service clump; the guest agent step must
+ * never turn its api.server off or re-register it against itself.
+ * @param {string[]} serviceIds
+ */
+export function crowdsecIsLapiServerHost(serviceIds) {
+  return Array.isArray(serviceIds) && serviceIds.includes(CROWDSEC_LAPI_SERVICE_ID);
+}
+
 /**
  * @param {Record<string, string>} [flags]
  */
@@ -62,6 +75,19 @@ export function crowdsecAgentEnrollCommand(lapiUrl, enrollKey) {
     "  apt-get install -y -qq crowdsec",
     "fi",
     "mkdir -p /etc/crowdsec",
+    `LAPI_URL='${url}'`,
+    // Safety net when inventory did not flag the host: if lapi_url points at this
+    // machine, it is the LAPI server. Leave api.server enabled and its creds alone.
+    "LAPI_HOST=$(printf '%s' \"$LAPI_URL\" | sed -E 's#^[A-Za-z]+://##; s#^\\[##; s#\\].*$##; s#[:/].*$##')",
+    "IS_LAPI_HOST=0",
+    'case "$LAPI_HOST" in 127.*|localhost|::1) IS_LAPI_HOST=1 ;; esac',
+    "for a in $(hostname -I 2>/dev/null || true) $(hostname -s 2>/dev/null || true) $(hostname -f 2>/dev/null || true); do",
+    '  if [ "$a" = "$LAPI_HOST" ]; then IS_LAPI_HOST=1; fi',
+    "done",
+    'if [ "$IS_LAPI_HOST" = "1" ]; then',
+    '  echo "hdc: $LAPI_HOST is this host (CrowdSec LAPI server); leaving api.server enabled"',
+    "  exit 0",
+    "fi",
     // Prefer in-place yaml edit over cscli config set (colons in values).
     "python3 - <<'PY' || true",
     "import pathlib",
@@ -76,7 +102,6 @@ export function crowdsecAgentEnrollCommand(lapiUrl, enrollKey) {
     "path.write_text(yaml.safe_dump(cfg, default_flow_style=False, sort_keys=False), encoding='utf-8')",
     "PY",
     "CREDS=/etc/crowdsec/local_api_credentials.yaml",
-    `LAPI_URL='${url}'`,
     `TOKEN='${key}'`,
     "NEED_REGISTER=1",
     'if [ -f "$CREDS" ] && grep -q "login:" "$CREDS" 2>/dev/null; then',
@@ -147,6 +172,15 @@ export async function ensureCrowdsecAgent(opts) {
     }
   }
 
+  const effectiveRepoRoot = opts.repoRoot ?? "";
+  const serviceIds = serviceIdsForSystem(effectiveRepoRoot, opts.systemId);
+  if (crowdsecIsLapiServerHost(serviceIds)) {
+    opts.log.info(
+      `${opts.exec.label}: CrowdSec agent skipped (${opts.systemId} hosts the LAPI service "${CROWDSEC_LAPI_SERVICE_ID}")`,
+    );
+    return { ok: true, skipped: true, message: "LAPI server host; managed by the crowdsec service" };
+  }
+
   if (!enrollKey) {
     return {
       ok: true,
@@ -164,8 +198,6 @@ export async function ensureCrowdsecAgent(opts) {
       throw new Error(detail);
     }
 
-    const effectiveRepoRoot = opts.repoRoot ?? "";
-    const serviceIds = serviceIdsForSystem(effectiveRepoRoot, opts.systemId);
     const collections = guestAgentCollectionsForServices(block, serviceIds);
     const collCmd = crowdsecAgentCollectionsCommand(collections);
     if (collCmd) {
