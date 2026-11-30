@@ -12,8 +12,7 @@ import {
   siteUsesRequestLimits,
   normalizeLocationPath,
   normalizeRetryAfterPattern,
-  escapeRegexMetaInLocationPath,
-  escapeRegexDollars,
+  renderLocationPath,
   renderModsecurityMainConf,
   renderProxyHeaders,
   renderDefaultCatchAllVhost,
@@ -565,9 +564,24 @@ describe("nginx-waf render", () => {
     expect(normalizeLocationPath("/mcp")).toBe("/mcp");
     expect(normalizeRetryAfterPattern("~* ^/(auth|login)(/|$)")).toBe("~*^/(auth|login)(/|$)");
     expect(normalizeRetryAfterPattern("~*^/(auth|login)(/|$)")).toBe("~*^/(auth|login)(/|$)");
-    expect(escapeRegexMetaInLocationPath("~* ^/(auth|login)(/|$)")).toBe("~* ^/(auth|login)(/|\\$)");
-    expect(escapeRegexDollars("~*^/(auth|login)(/|$)")).toBe("~*^/(auth|login)(/|\\$)");
-    expect(escapeRegexMetaInLocationPath("/mcp")).toBe("/mcp");
+    expect(renderLocationPath("/mcp")).toBe("/mcp");
+  });
+
+  it("keeps $ as a bare regex anchor in locations and Retry-After map keys", () => {
+    // nginx does not interpolate variables in location regexes or map regex keys;
+    // "\\$" would make PCRE match a literal dollar sign, so the location never matches.
+    expect(renderLocationPath("~* ^/(auth|login)(/|$)")).toBe("~* ^/(auth|login)(/|$)");
+    expect(renderLocationPath("~^/healthz$")).toBe("~ ^/healthz$");
+    expect(renderLocationPath("~* \\.php$")).toBe("~* \\.php$");
+    // An explicit literal-dollar escape written by the operator is left as written.
+    expect(renderLocationPath("~ ^/a\\$b")).toBe("~ ^/a\\$b");
+    const map = renderRetryAfterMap({
+      variable: "hdc_retry_after_x",
+      defaultSeconds: 2,
+      rules: [{ pattern: "~* ^/(auth|login)(/|$)", seconds: 60 }],
+    });
+    expect(map).toContain("~*^/(auth|login)(/|$) 60;");
+    expect(map).not.toContain("\\$");
   });
 
   it("renderConnLimitZones and auth hash helpers emit expected directives", () => {
