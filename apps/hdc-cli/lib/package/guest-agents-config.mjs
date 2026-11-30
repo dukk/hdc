@@ -71,6 +71,29 @@ export function guestAgentVaultKey(block, field, fallback) {
 }
 
 /**
+ * System ids opted out of a guest agent (e.g. guest_agents.wazuh.exclude_system_ids).
+ * @param {unknown} block
+ * @returns {string[]}
+ */
+export function guestAgentExcludedSystemIds(block) {
+  if (!isObject(block)) return [];
+  const raw = block.exclude_system_ids;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
+}
+
+/**
+ * True when systemId is listed in the agent block's exclude_system_ids.
+ * @param {unknown} block
+ * @param {string | undefined} systemId
+ */
+export function guestAgentExcludesSystem(block, systemId) {
+  const id = String(systemId ?? "").trim();
+  if (!id) return false;
+  return guestAgentExcludedSystemIds(block).includes(id);
+}
+
+/**
  * Resolve proxmox clump root from repo layout.
  *
  * @param {string} [proxmoxPackageRoot]

@@ -440,7 +440,13 @@
           "properties": {
             "enabled": { "type": ["boolean", "integer"] },
             "manager_host": { "type": "string", "minLength": 1 },
-            "registration_password_vault_key": { "type": "string", "minLength": 1 }
+            "registration_password_vault_key": { "type": "string", "minLength": 1 },
+            "exclude_system_ids": {
+              "type": "array",
+              "description": "Inventory system ids the guest baseline never installs (or reinstalls) wazuh-agent on. Nothing is removed from them.",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            }
           }
         }
       }

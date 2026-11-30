@@ -46,11 +46,23 @@ function memoryMbFromDeployment(deployment) {
   return sizing?.memoryMb;
 }
 
+/**
+ * Inventory system id of a deployment. Clump configs use system_id; some clumps
+ * (nginx-waf) hand the baseline a normalised deployment with systemId instead.
+ * @param {unknown} deployment
+ * @returns {string}
+ */
+export function deploymentSystemId(deployment) {
+  if (!isObject(deployment)) return "";
+  for (const key of ["system_id", "systemId"]) {
+    const v = deployment[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
 function baselineFlagsForDeployment(deployment, flags) {
-  const systemId =
-    deployment && typeof deployment.system_id === "string"
-      ? deployment.system_id.trim()
-      : "";
+  const systemId = deploymentSystemId(deployment);
   if (!isNagiosGuestSystem(systemId)) {
     return flags ?? {};
   }
@@ -120,12 +132,7 @@ export async function ensureGuestLinuxBaseline(opts) {
       ? /** @type {Record<string, unknown>} */ (deployment).mode
       : undefined;
 
-  const systemId =
-    deployment && typeof deployment === "object" && !Array.isArray(deployment)
-      ? typeof /** @type {Record<string, unknown>} */ (deployment).system_id === "string"
-        ? /** @type {Record<string, unknown>} */ (deployment).system_id.trim()
-        : ""
-      : "";
+  const systemId = deploymentSystemId(deployment);
 
   const effectiveFlags = baselineFlagsForDeployment(
     deployment && isObject(deployment) ? deployment : undefined,
@@ -280,6 +287,7 @@ export async function ensureGuestLinuxBaseline(opts) {
     vaultAccess: opts.vaultAccess,
     proxmoxPackageRoot,
     repoRoot: effectiveRepoRoot,
+    systemId,
   });
   const root_login_disabled = ensureRootDisabled({
     exec: opts.exec,

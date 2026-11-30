@@ -3,6 +3,7 @@ import { flagGet } from "./parse-argv-flags.mjs";
 import { waitForAptLock } from "./apt-lock-wait.mjs";
 import {
   guestAgentBlockEnabled,
+  guestAgentExcludesSystem,
   guestAgentStringField,
   guestAgentVaultKey,
   loadGuestAgentsConfig,
@@ -119,6 +120,7 @@ export function wazuhAgentInstallCommand(managerHost, registrationPassword, agen
  * @param {ReturnType<import("./package-vault-access.mjs").createPackageVaultAccess>} [opts.vaultAccess]
  * @param {string} [opts.proxmoxPackageRoot]
  * @param {string} [opts.repoRoot]
+ * @param {string} [opts.systemId] inventory system id; checked against guest_agents.wazuh.exclude_system_ids
  */
 export async function ensureWazuhAgent(opts) {
   if (wazuhAgentSkippedByFlags(opts.flags)) {
@@ -131,6 +133,19 @@ export async function ensureWazuhAgent(opts) {
   const { wazuh: block } = loadGuestAgentsConfig(pxRoot);
   if (!guestAgentBlockEnabled(block)) {
     return { ok: true, skipped: true, message: "guest_agents.wazuh disabled or not configured" };
+  }
+
+  // Opted-out hosts: no install, no version purge, no removal. An agent that is
+  // already there is left exactly as it is (removal is a manual, deliberate step).
+  if (guestAgentExcludesSystem(block, opts.systemId)) {
+    opts.log.info(
+      `${opts.exec.label}: Wazuh agent skipped (${opts.systemId} in guest_agents.wazuh.exclude_system_ids)`,
+    );
+    return {
+      ok: true,
+      skipped: true,
+      message: `excluded by guest_agents.wazuh.exclude_system_ids (${opts.systemId})`,
+    };
   }
 
   const managerHost = guestAgentStringField(block, "manager_host");
