@@ -627,7 +627,13 @@
           "additionalProperties": { "$ref": "#/$defs/provision_ha_group" },
           "description": "Named HA groups (id → nodes and options)."
         },
-        "defaults": { "$ref": "#/$defs/provision_ha_defaults" }
+        "defaults": { "$ref": "#/$defs/provision_ha_defaults" },
+        "prune_rules": {
+          "type": "array",
+          "description": "Lists HA rule/group ids that maintain may delete when they're absent from provision.ha.groups, even without an hdc-managed comment marker (consumed by hdc-clumps proxmox maintain --only ha, commit 2c35407).",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        }
       }
     },
     "provision_startup": {
