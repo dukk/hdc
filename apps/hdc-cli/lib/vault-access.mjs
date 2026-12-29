@@ -10,6 +10,7 @@ import {
   bwListOrgItemEntries,
   bwReadOrgSecretsDetailed,
   bwSetPassword,
+  clearBwItemCache,
   isVaultwardenAmbiguityError,
   ensureBwUnlocked,
   getProcessBwSession,
@@ -535,17 +536,117 @@ export function createVaultAccess(deps) {
   }
 
   /**
-   * @param {string} key
+   * @param {string} text
+   * @param {string} value
+   * @returns {string}
    */
-  async function deleteSecret(key) {
+  function redactSecretValue(text, value) {
+    if (!value) return text;
+    return text.split(value).join("[redacted]");
+  }
+
+  /**
+   * Write a secret and confirm the stored value by reading it back.
+   * Vaultwarden backends (auto or vaultwarden) write the organization item and
+   * never fall back to the local vault. The item cache is cleared and the item
+   * is re-read from bw before the local copy is updated.
+   *
+   * @param {string} key
+   * @param {string} value
+   * @returns {Promise<void>}
+   */
+  async function setSecretConfirmed(key, value) {
+    if (typeof value !== "string" || value.length === 0) {
+      throw new Error(`setSecretConfirmed: empty value for ${key}`);
+    }
+
+    const confirmLocal = async () => {
+      await setLocalSecret(key, value);
+      const data = await readLocalSecrets({ createIfMissing: false });
+      const stored = data && typeof data[key] === "string" ? data[key] : "";
+      if (stored !== value) {
+        throw new Error(`setSecretConfirmed: local readback for ${key} did not match`);
+      }
+    };
+
     if (isLocalOnlyVaultKey(key) || backendMode() === "local") {
-      let data = await readLocalSecrets({ createIfMissing: false });
-      if (data === null) return false;
-      if (!(key in data)) return false;
-      delete data[key];
-      const pass = await unlockLocal();
-      writeVault(vaultPath(), pass, data);
-      return true;
+      await confirmLocal();
+      return;
+    }
+
+    try {
+      const session = await ensureBwUnlocked(
+        vwCli,
+        async (k) => {
+          const data = await readLocalSecrets({ createIfMissing: false });
+          if (data === null) return null;
+          const v = data[k];
+          return typeof v === "string" && v.length > 0 ? v : null;
+        },
+        async (k, val) => {
+          await setLocalSecret(k, val);
+        },
+      );
+      const uris = await resolveUrisForSecretKey(key, deps.env);
+      bwSetPassword(vwCli, session, key, value, uris ? { uris } : {});
+      clearBwItemCache();
+      vaultwardenSecretCache.delete(key);
+      const stored = bwGetPassword(vwCli, session, key);
+      if (stored !== value) {
+        throw new Error(`setSecretConfirmed: Vaultwarden readback for ${key} did not match`);
+      }
+      vaultwardenSecretCache.set(key, value);
+      await setLocalSecret(key, value);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.startsWith("setSecretConfirmed:")) throw e;
+      throw new Error(`setSecretConfirmed: ${key}: ${redactSecretValue(msg, value)}`);
+    }
+  }
+
+  /**
+   * @param {string} key
+   * @returns {Promise<boolean>}
+   */
+  async function deleteLocalSecret(key) {
+    let data = await readLocalSecrets({ createIfMissing: false });
+    if (data === null) return false;
+    if (!(key in data)) return false;
+    delete data[key];
+    const pass = await unlockLocal();
+    writeVault(vaultPath(), pass, data);
+    return true;
+  }
+
+  /**
+   * @param {string} key
+   * @param {{ includeLocal?: boolean }} [options]
+   * @returns {Promise<boolean | { vaultwarden: boolean; local: boolean }>}
+   */
+  async function deleteSecret(key, options = {}) {
+    const includeLocal = options.includeLocal === true;
+    if (isLocalOnlyVaultKey(key) || backendMode() === "local") {
+      const local = await deleteLocalSecret(key);
+      if (includeLocal) return { vaultwarden: false, local };
+      return local;
+    }
+    if (includeLocal) {
+      const session = await ensureBwUnlocked(
+        vwCli,
+        async (k) => {
+          const data = await readLocalSecrets({ createIfMissing: false });
+          if (data === null) return null;
+          const v = data[k];
+          return typeof v === "string" && v.length > 0 ? v : null;
+        },
+        async (k, val) => {
+          await setLocalSecret(k, val);
+        },
+      );
+      const vaultwarden = bwDeleteItem(vwCli, session, key);
+      if (vaultwarden) vaultwardenSecretCache.delete(key);
+      const local = await deleteLocalSecret(key);
+      return { vaultwarden, local };
     }
     try {
       const session = await ensureBwUnlocked(
@@ -694,6 +795,7 @@ export function createVaultAccess(deps) {
     getSecret,
     getSecretLogin,
     setSecret,
+    setSecretConfirmed,
     deleteSecret,
     unlockVaultwarden,
     listSecretKeys,

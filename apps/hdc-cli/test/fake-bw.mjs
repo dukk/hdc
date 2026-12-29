@@ -174,6 +174,7 @@ if (args[0] === "get" && args[1] === "password") {
 
 if (args[0] === "create" && args[1] === "item") {
   requireUnlocked();
+  if (process.env.FAKE_BW_CREATE_FAIL === "1") fail("Failed to create item.");
   const encoded = args[2] || readStdin();
   if (!encoded.trim()) fail("No item data.");
   const item = decodeItem(encoded);
@@ -183,14 +184,18 @@ if (args[0] === "create" && args[1] === "item") {
   const id = item.id || `item-${vault.nextId}`;
   vault.nextId = (vault.nextId ?? 1) + 1;
   const stored = { ...item, id, object: "item", deletedDate: null };
+  if (process.env.FAKE_BW_CREATE_WRONG_VALUE === "1" && stored.login && typeof stored.login === "object") {
+    stored.login = { ...stored.login, password: "stored-different-value" };
+  }
   vault.items.push(stored);
   saveVault(vault);
-  process.stdout.write(`${JSON.stringify(stored)}\n`);
+  process.stdout.write(`${JSON.stringify({ ...stored, login: item.login })}\n`);
   process.exit(0);
 }
 
 if (args[0] === "edit" && args[1] === "item") {
   requireUnlocked();
+  if (process.env.FAKE_BW_EDIT_FAIL === "1") fail("Failed to edit item.");
   const id = args[2];
   const encoded = args[3] || readStdin();
   if (!encoded.trim()) fail("No item data.");

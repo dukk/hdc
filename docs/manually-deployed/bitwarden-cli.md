@@ -120,6 +120,8 @@ Store a secret:
 hdc secrets set HDC_PROXMOX_API_TOKEN
 ```
 
+Library callers that must not rotate a guest until Vaultwarden holds the new value use `setSecretConfirmed(key, value)`. In `auto` or `vaultwarden` mode it writes the organization item, clears the item cache, re-reads the item from `bw`, and throws if the readback does not match. It does not fall back to the local vault. On success it also updates the local copy. `setSecret` keeps its existing auto-mode fallback. `deleteSecret(key)` still removes only the Vaultwarden item. `deleteSecret(key, { includeLocal: true })` removes the Vaultwarden item and the local copy and returns `{ vaultwarden, local }`.
+
 List keys (Vaultwarden rows show the resolved key, item name, and `ENV_NAME`; duplicates are flagged; values are never printed):
 
 ```powershell

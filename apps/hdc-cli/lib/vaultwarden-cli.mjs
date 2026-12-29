@@ -277,7 +277,7 @@ function bwEncodeJson(deps, value) {
 /**
  * Drop the in-process item listing so the next read sees writes.
  */
-function clearBwItemCache() {
+export function clearBwItemCache() {
   processBwOrgItems = null;
   processBwOrgFullItems = null;
 }
