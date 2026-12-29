@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,29 +16,19 @@ describe("bind-tsig", () => {
     expect(Buffer.from(s, "base64").length).toBe(32);
   });
 
-  it("writeBindTsigSecretToConfig persists bind.tsig_secret", () => {
+  it("writeBindTsigSecretToConfig refuses to write the secret", () => {
     const dir = mkdtempSync(join(tmpdir(), "bind-tsig-"));
     const path = join(dir, "config.json");
     const cfg = { schema_version: 2, bind: { primary_ip: "192.0.2.2" }, zones: [], deployments: [] };
     writeFileSync(path, JSON.stringify(cfg));
-    writeBindTsigSecretToConfig(path, "abc123==");
+    expect(() => writeBindTsigSecretToConfig(path, "abc123==")).toThrow(/refusing to write the TSIG secret/);
     const written = JSON.parse(readFileSync(path, "utf8"));
-    expect(written.bind.tsig_secret).toBe("abc123==");
+    expect(written.bind.tsig_secret).toBeUndefined();
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("writeBindTsigSecretToConfig preserves $hdc.include zones on disk", () => {
+  it("writeBindTsigSecretToConfig leaves $hdc.include zones unchanged", () => {
     const dir = mkdtempSync(join(tmpdir(), "bind-tsig-split-"));
-    const zonesDir = join(dir, "zones");
-    mkdirSync(zonesDir, { recursive: true });
-    writeFileSync(
-      join(zonesDir, "example.test.json"),
-      JSON.stringify({
-        id: "example.test",
-        zone_type: "forward",
-        records: [{ type: "A", name: "host", data: "192.0.2.1", ttl: 3600 }],
-      }),
-    );
     const path = join(dir, "config.json");
     writeFileSync(
       path,
@@ -49,11 +39,12 @@ describe("bind-tsig", () => {
         deployments: [{ system_id: "vm-bind-a", role: "primary" }],
       })}\n`,
     );
-    writeBindTsigSecretToConfig(path, "split-layout-secret==");
+    expect(() => writeBindTsigSecretToConfig(path, "split-layout-secret==")).toThrow(
+      /refusing to write the TSIG secret/,
+    );
     const written = JSON.parse(readFileSync(path, "utf8"));
-    expect(written.bind.tsig_secret).toBe("split-layout-secret==");
+    expect(written.bind.tsig_secret).toBeUndefined();
     expect(written.zones).toEqual([{ "$hdc.include": "zones/example.test.json" }]);
-    expect(written.zones[0].id).toBeUndefined();
     rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -80,8 +71,11 @@ describe("resolveBindTsigSecret", () => {
     const store = { ...secrets };
     return {
       unlock: vi.fn(async () => "pass"),
-      readSecrets: vi.fn(async () => ({ ...store })),
+      getSecret: vi.fn(async (key) => store[key] ?? ""),
       setSecret: vi.fn(async (key, value) => {
+        store[key] = value;
+      }),
+      setSecretConfirmed: vi.fn(async (key, value) => {
         store[key] = value;
       }),
     };
@@ -89,7 +83,7 @@ describe("resolveBindTsigSecret", () => {
 
   const global = { tsigVaultKey: "HDC_BIND_TSIG_KEY" };
 
-  it("uses bind.tsig_secret from config without generating", async () => {
+  it("vault wins over a stale config value", async () => {
     const cfg = {
       schema_version: 2,
       bind: { tsig_secret: "from-config==" },
@@ -97,7 +91,7 @@ describe("resolveBindTsigSecret", () => {
       deployments: [],
     };
     writeFileSync(cfgPath, JSON.stringify(cfg));
-    const vault = makeVault();
+    const vault = makeVault({ HDC_BIND_TSIG_KEY: "from-vault==" });
     const log = vi.fn();
     const secret = await resolveBindTsigSecret({
       cfgPath,
@@ -106,12 +100,15 @@ describe("resolveBindTsigSecret", () => {
       vault,
       log,
     });
-    expect(secret).toBe("from-config==");
-    expect(vault.setSecret).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", "from-config==");
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("config.json"));
+    expect(secret).toBe("from-vault==");
+    expect(vault.setSecret).not.toHaveBeenCalled();
+    expect(vault.setSecretConfirmed).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(cfgPath, "utf8")).bind.tsig_secret).toBe("from-config==");
+    expect(log.mock.calls.flat().join("\n")).not.toContain("from-vault==");
+    expect(log.mock.calls.flat().join("\n")).not.toContain("from-config==");
   });
 
-  it("generates and writes config when missing everywhere", async () => {
+  it("generates and saves to the vault only with setSecretConfirmed", async () => {
     const cfg = { schema_version: 2, bind: {}, zones: [], deployments: [] };
     writeFileSync(cfgPath, JSON.stringify(cfg));
     const vault = makeVault();
@@ -119,11 +116,13 @@ describe("resolveBindTsigSecret", () => {
     const secret = await resolveBindTsigSecret({ cfgPath, cfg, global, vault, log });
     expect(Buffer.from(secret, "base64").length).toBe(32);
     const written = JSON.parse(readFileSync(cfgPath, "utf8"));
-    expect(written.bind.tsig_secret).toBe(secret);
-    expect(vault.setSecret).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", secret);
+    expect(written.bind.tsig_secret).toBeUndefined();
+    expect(vault.setSecretConfirmed).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", secret);
+    expect(vault.setSecret).not.toHaveBeenCalled();
+    expect(log.mock.calls.flat().join("\n")).not.toContain(secret);
   });
 
-  it("regenerate replaces config and vault", async () => {
+  it("refuses --regenerate-tsig", async () => {
     const cfg = {
       schema_version: 2,
       bind: { tsig_secret: "old-secret==" },
@@ -132,15 +131,17 @@ describe("resolveBindTsigSecret", () => {
     };
     writeFileSync(cfgPath, JSON.stringify(cfg));
     const vault = makeVault({ HDC_BIND_TSIG_KEY: "old-secret==" });
-    const secret = await resolveBindTsigSecret({
-      cfgPath,
-      cfg,
-      global,
-      vault,
-      regenerate: true,
-      log: () => {},
-    });
-    expect(secret).not.toBe("old-secret==");
-    expect(JSON.parse(readFileSync(cfgPath, "utf8")).bind.tsig_secret).toBe(secret);
+    await expect(
+      resolveBindTsigSecret({
+        cfgPath,
+        cfg,
+        global,
+        vault,
+        regenerate: true,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/--regenerate-tsig is refused/);
+    expect(JSON.parse(readFileSync(cfgPath, "utf8")).bind.tsig_secret).toBe("old-secret==");
+    expect(vault.setSecretConfirmed).not.toHaveBeenCalled();
   });
 });

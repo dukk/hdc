@@ -273,7 +273,7 @@ Example: `hdc run service solidtime deploy --`
 | `maintain` | Grow root disk when `defaults.proxmox.qemu.rootfs_gb` exceeds live size (`--skip-disk-resize`); re-push dnscrypt-proxy (ODoH) and named options (forwarders) on all nodes; re-render zone files on primary (timestamp SOA serial); verify SOA serial match on secondary; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`) |
 | `query` | `named` service status and per-zone `dig SOA` on each node |
 
-TSIG: deploy auto-generates `bind.tsig_secret` in `config.json` and syncs vault `HDC_BIND_TSIG_KEY` when missing; `--regenerate-tsig` to rotate.
+TSIG: vault `HDC_BIND_TSIG_KEY` is the source of truth; deploy does not write the secret to `config.json`; `--regenerate-tsig` is refused; rotate with `hdc run service bind maintain -- --only tsig` (then `--phase acme`, then `--phase retire --acme-updated`).
 
 Example: `hdc run service bind deploy -- --destroy-existing`
 

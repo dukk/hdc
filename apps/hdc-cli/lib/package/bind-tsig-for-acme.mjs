@@ -33,22 +33,37 @@ export function loadBindTsigSecretFromConfig(repoRoot) {
 }
 
 /**
- * Vault TSIG for certbot dns-01, falling back to bind.config bind.tsig_secret when vault value is invalid.
+ * TSIG for certbot dns-01. The vault value wins when present.
+ * Config `bind.tsig_secret` is used only when the vault has no value.
+ * A present vault value that fails {@link bindTsigSecretLooksValid} is an error:
+ * after a rotation the config value is the old secret.
+ *
+ * `getSecret` is called with `optional: true` so a missing key returns "" instead
+ * of prompting. A Vaultwarden read failure still throws and is not treated as missing.
+ *
  * @param {Awaited<ReturnType<typeof import("./package-vault-access.mjs").createPackageVaultAccess>>} vault
  * @param {string} vaultKey
  * @param {string} repoRoot
+ * @returns {Promise<string>}
  */
 export async function resolveBindTsigForAcme(vault, vaultKey, repoRoot) {
-  let tsig = String(
-    await vault.getSecret(vaultKey, {
-      promptLabel: `vault secret ${vaultKey}`,
-    }),
-  ).trim();
-  if (!bindTsigSecretLooksValid(tsig)) {
-    const fromConfig = loadBindTsigSecretFromConfig(repoRoot);
-    if (bindTsigSecretLooksValid(fromConfig)) {
-      tsig = fromConfig;
+  const fromVault = String((await vault.getSecret(vaultKey, { optional: true })) || "").trim();
+  if (fromVault) {
+    if (!bindTsigSecretLooksValid(fromVault)) {
+      throw new Error(
+        `vault ${vaultKey} has a TSIG value that failed validation; refusing to fall back to bind.tsig_secret`,
+      );
     }
+    return fromVault;
   }
-  return tsig;
+
+  const fromConfig = loadBindTsigSecretFromConfig(repoRoot);
+  if (fromConfig) {
+    process.stderr.write(
+      `warning: vault ${vaultKey} has no TSIG value; using bind.tsig_secret from config. The value is not printed.\n`,
+    );
+    return fromConfig;
+  }
+
+  throw new Error(`no BIND TSIG secret in vault ${vaultKey} or bind.tsig_secret`);
 }
