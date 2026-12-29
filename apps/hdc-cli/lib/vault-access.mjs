@@ -8,8 +8,9 @@ import {
   bwItemExistsInOrg,
   bwCheckSecretKey,
   bwListOrgItemEntries,
-  bwReadOrgSecrets,
+  bwReadOrgSecretsDetailed,
   bwSetPassword,
+  isVaultwardenAmbiguityError,
   ensureBwUnlocked,
   getProcessBwSession,
   vaultwardenCliDepsFromCli,
@@ -221,7 +222,8 @@ export function createVaultAccess(deps) {
             await setLocalSecret(key, value);
           },
         );
-        const out = bwReadOrgSecrets(vwCli, session);
+        const { secrets: out, ambiguousKeys } = bwReadOrgSecretsDetailed(vwCli, session);
+        const ambiguous = new Set(ambiguousKeys);
         seedVaultwardenCache(out);
         const local = await readLocalSecrets(unlockOpts);
         if (local) {
@@ -229,11 +231,15 @@ export function createVaultAccess(deps) {
             if (typeof v !== "string" || !v) continue;
             // Always apply local-only bootstrap keys; also fill gaps for secrets
             // that exist only in ~/.hdc/vault.enc (not yet pushed to Vaultwarden).
+            // An ambiguous Vaultwarden key is not a gap: filling it from the local
+            // vault would hide the duplicate and a later set could create another item.
+            if (ambiguous.has(k) && !isLocalOnlyVaultKey(k)) continue;
             if (isLocalOnlyVaultKey(k) || !out[k]) out[k] = v;
           }
         }
         return out;
       } catch (e) {
+        if (isVaultwardenAmbiguityError(e)) throw e;
         if (isAutoSecretBackend(deps.env)) {
           deps.warn(`Vaultwarden backend unavailable (${/** @type {Error} */ (e).message}); using local vault.`);
           return readLocalSecrets(unlockOpts);
@@ -411,6 +417,7 @@ export function createVaultAccess(deps) {
         return value;
       }
     } catch (e) {
+      if (isVaultwardenAmbiguityError(e)) throw e;
       if (isAutoSecretBackend(deps.env)) {
         deps.warn(`Vaultwarden backend unavailable (${/** @type {Error} */ (e).message}); using local vault for ${key}.`);
         return getSecretLocal(key, options);
@@ -470,6 +477,7 @@ export function createVaultAccess(deps) {
           if (optional) return null;
           throw e;
         }
+        if (isVaultwardenAmbiguityError(e)) throw e;
         if (isAutoSecretBackend(deps.env)) {
           deps.warn(
             `Vaultwarden backend unavailable (${msg}); using local vault for ${key} login.`,
@@ -516,6 +524,7 @@ export function createVaultAccess(deps) {
           vaultwardenSecretCache.set(key, value);
       await setLocalSecret(key, value);
     } catch (e) {
+      if (isVaultwardenAmbiguityError(e)) throw e;
       if (isAutoSecretBackend(deps.env)) {
         deps.warn(`Vaultwarden backend unavailable (${/** @type {Error} */ (e).message}); saving ${key} to local vault.`);
         await setLocalSecret(key, value);
@@ -555,6 +564,7 @@ export function createVaultAccess(deps) {
       if (deleted) vaultwardenSecretCache.delete(key);
       return deleted;
     } catch (e) {
+      if (isVaultwardenAmbiguityError(e)) throw e;
       if (isAutoSecretBackend(deps.env)) {
         let data = await readLocalSecrets({ createIfMissing: false });
         if (data === null || !(key in data)) return false;
@@ -669,6 +679,7 @@ export function createVaultAccess(deps) {
         await setLocalSecret(k, value);
       },
     );
+    // listSecretKeys already warned about field issues while building entries.
     return {
       mode: "vaultwarden",
       results: requested.map((key) => bwCheckSecretKey(vwCli, session, key)),

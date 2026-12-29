@@ -7,7 +7,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCli } from "./cli-app.mjs";
 import { createMemoryCliDeps } from "../test/memory-cli-deps.mjs";
 import { writeVault } from "../vault.mjs";
-import { clearVaultPassphraseProcessCache } from "./vault-access.mjs";
+import {
+  clearVaultPassphraseProcessCache,
+  createVaultAccess,
+  vaultDepsFromCli,
+} from "./vault-access.mjs";
+import { syncVaultKeyUris } from "./vaultwarden-sync-uris.mjs";
+import { buildAllVaultKeyUris } from "./vault-key-uris.mjs";
+import { repoRoot } from "../paths.mjs";
 import {
   bwDeleteItem,
   bwGetLoginCredentials,
@@ -512,5 +519,249 @@ describe("vaultwarden ENV_NAME lookup via fake bw", () => {
     expect(checkOut).toMatch(/HDC_MISSING\tmissing/);
     expect(checkOut).toMatch(/HDC_DUP\tambiguous/);
     expect(checkOut).not.toMatch(/secret-field|secret-name|secret-dup/);
+  });
+
+  it("bulk read, list, and check agree when a field wins over a leftover name", () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-field",
+        name: "Proxmox token",
+        fields: [{ name: "ENV_NAME", value: "HDC_PROXMOX_API_TOKEN", type: 0 }],
+        login: { username: "x", password: "field-secret", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-name",
+        name: "HDC_PROXMOX_API_TOKEN",
+        login: { username: "x", password: "name-secret", totp: null, uris: [] },
+      }),
+    ]);
+    const deps = makeDeps();
+    expect(bwReadOrgSecrets(deps, "sess")).toEqual({ HDC_PROXMOX_API_TOKEN: "field-secret" });
+    const rows = bwListOrgItemEntries(makeDeps(), "sess");
+    expect(rows.every((row) => row.duplicate === false)).toBe(true);
+    expect(rows.map((row) => row.id).sort()).toEqual(["item-field", "item-name"]);
+  });
+
+  it("bulk read leaves an ambiguous key out and still returns the other secrets", () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-ok",
+        name: "HDC_OK",
+        login: { username: "HDC_OK", password: "ok-secret", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-dup-a",
+        name: "Dup A",
+        fields: [{ name: "ENV_NAME", value: "HDC_DUP", type: 0 }],
+        login: { username: "x", password: "secret-dup-a", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-dup-b",
+        name: "Dup B",
+        fields: [{ name: "ENV_NAME", value: "HDC_DUP", type: 0 }],
+        login: { username: "x", password: "secret-dup-b", totp: null, uris: [] },
+      }),
+    ]);
+    const deps = makeDeps();
+    expect(bwReadOrgSecrets(deps, "sess")).toEqual({ HDC_OK: "ok-secret" });
+    expect(deps._capture.warn.join("\n")).toMatch(/HDC_DUP is ambiguous/);
+    expect(deps._capture.warn.join("\n")).toMatch(/Dup A/);
+    expect(deps._capture.warn.join("\n")).toMatch(/Dup B/);
+    expect(deps._capture.warn.join("\n")).not.toMatch(/ok-secret|secret-dup-a|secret-dup-b/);
+    expect(() => bwGetPassword(deps, "sess", "HDC_DUP")).toThrow(/ambiguous/);
+    expect(bwGetPassword(deps, "sess", "HDC_OK")).toBe("ok-secret");
+  });
+
+  it("readSecrets does not fill an ambiguous key from the local vault or treat it as missing", async () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-ok",
+        name: "HDC_OK",
+        login: { username: "HDC_OK", password: "ok-secret", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-dup-a",
+        name: "Dup A",
+        fields: [{ name: "ENV_NAME", value: "HDC_DUP", type: 0 }],
+        login: { username: "x", password: "secret-dup-a", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-dup-b",
+        name: "Dup B",
+        fields: [{ name: "ENV_NAME", value: "HDC_DUP", type: 0 }],
+        login: { username: "x", password: "secret-dup-b", totp: null, uris: [] },
+      }),
+    ]);
+    const vaultPath = join(root, "hdc-vault.enc");
+    writeVault(vaultPath, "pw", {
+      HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass",
+      HDC_DUP: "local-dup",
+      HDC_OK: "local-ok",
+    });
+    const capture = { log: [], warn: [], err: [] };
+    const deps = {
+      env: {
+        ...process.env,
+        HDC_VAULT_PASSPHRASE: "pw",
+        HDC_SECRET_BACKEND: "auto",
+        HDC_BW_EXECUTABLE: FAKE_BW,
+        HDC_VAULTWARDEN_URL: "https://vault.example.test",
+        HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+        HDC_VAULTWARDEN_ORGANIZATION_ID: ORG_ID,
+        HDC_VAULTWARDEN_COLLECTION_ID: COLL_ID,
+        FAKE_BW_VAULT: vaultFile,
+        FAKE_BW_ARGV_LOG: argvLog,
+      },
+      log: (...a) => capture.log.push(a.join(" ")),
+      error: (...a) => capture.err.push(a.join(" ")),
+      warn: (...a) => capture.warn.push(a.join(" ")),
+      defaultVaultPath: () => vaultPath,
+      existsSync: () => true,
+      readLineQuestion: async () => "",
+      spawnSync,
+    };
+    const access = createVaultAccess(vaultDepsFromCli(deps));
+    const secrets = await access.readSecrets({ createIfMissing: false });
+    expect(secrets.HDC_OK).toBe("ok-secret");
+    expect(secrets.HDC_DUP).toBeUndefined();
+    expect(capture.warn.join("\n")).toMatch(/HDC_DUP is ambiguous/);
+    expect(capture.warn.join("\n")).not.toMatch(/using local vault/);
+    await expect(access.getSecret("HDC_DUP", { optional: true })).rejects.toThrow(/ambiguous/);
+    await expect(access.getSecret("HDC_OK")).resolves.toBe("ok-secret");
+    await expect(access.setSecret("HDC_DUP", "created-again")).rejects.toThrow(/ambiguous/);
+    expect(storedItems().filter((it) => it.fields?.some((f) => f.value === "HDC_DUP")).length).toBe(2);
+    expect(JSON.stringify(storedItems())).not.toContain("created-again");
+  });
+
+  it("list and --check warn about hidden, spaced, and repeated ENV_NAME fields", async () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-hidden",
+        name: "Hidden field item",
+        fields: [{ name: "ENV_NAME", value: "HDC_HIDDEN", type: 1 }],
+        login: { username: "x", password: "hidden-secret", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-spaced",
+        name: "Spaced field item",
+        fields: [{ name: "ENV_NAME", value: " HDC_SPACED ", type: 0 }],
+        login: { username: "x", password: "spaced-secret", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-two",
+        name: "Two fields item",
+        fields: [
+          { name: "ENV_NAME", value: "HDC_TWO_A", type: 0 },
+          { name: "ENV_NAME", value: "HDC_TWO_B", type: 0 },
+        ],
+        login: { username: "x", password: "two-secret", totp: null, uris: [] },
+      }),
+    ]);
+    const vaultPath = join(root, "hdc-vault.enc");
+    writeVault(vaultPath, "pw", { HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass" });
+    const capture = { logLines: [], errorLines: [], warnLines: [] };
+    const deps = createMemoryCliDeps({
+      root,
+      capture,
+      defaultVaultPath: () => vaultPath,
+      envVars: {
+        HDC_VAULT_PASSPHRASE: "pw",
+        HDC_SECRET_BACKEND: "vaultwarden",
+        HDC_BW_EXECUTABLE: FAKE_BW,
+        HDC_VAULTWARDEN_URL: "https://vault.example.test",
+        HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+        HDC_VAULTWARDEN_ORGANIZATION_ID: ORG_ID,
+        HDC_VAULTWARDEN_COLLECTION_ID: COLL_ID,
+        FAKE_BW_VAULT: vaultFile,
+        FAKE_BW_ARGV_LOG: argvLog,
+      },
+    });
+    expect(await runCli(["secrets", "list"], deps)).toBe(0);
+    const listWarn = capture.warnLines.join("\n");
+    expect(listWarn).toMatch(/Hidden field item/);
+    expect(listWarn).toMatch(/hidden ENV_NAME/);
+    expect(listWarn).toMatch(/Spaced field item/);
+    expect(listWarn).toMatch(/leading or trailing spaces/);
+    expect(listWarn).toMatch(/Two fields item/);
+    expect(listWarn).toMatch(/2 ENV_NAME fields/);
+    expect(listWarn).not.toMatch(/hidden-secret|spaced-secret|two-secret/);
+    expect(bwGetPassword(makeDeps(), "sess", "HDC_HIDDEN")).toBeNull();
+    expect(bwGetPassword(makeDeps(), "sess", "HDC_SPACED")).toBeNull();
+
+    capture.warnLines.length = 0;
+    expect(await runCli(["secrets", "list", "--check", "HDC_TWO_A"], deps)).toBe(0);
+    expect(capture.warnLines.join("\n")).toMatch(/Two fields item/);
+  });
+
+  it("secrets list reports a clear error when Vaultwarden unlock fails", async () => {
+    writeVaultFile([]);
+    const vaultPath = join(root, "hdc-vault.enc");
+    writeVault(vaultPath, "pw", { HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass" });
+    const capture = { logLines: [], errorLines: [], warnLines: [] };
+    const deps = createMemoryCliDeps({
+      root,
+      capture,
+      defaultVaultPath: () => vaultPath,
+      envVars: {
+        HDC_VAULT_PASSPHRASE: "pw",
+        HDC_SECRET_BACKEND: "vaultwarden",
+        HDC_BW_EXECUTABLE: FAKE_BW,
+        HDC_VAULTWARDEN_URL: "https://vault.example.test",
+        HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+        HDC_VAULTWARDEN_ORGANIZATION_ID: ORG_ID,
+        HDC_VAULTWARDEN_COLLECTION_ID: COLL_ID,
+        FAKE_BW_VAULT: vaultFile,
+        FAKE_BW_ARGV_LOG: argvLog,
+        FAKE_BW_LOCKED: "1",
+      },
+    });
+    expect(await runCli(["secrets", "list"], deps)).toBe(1);
+    expect(capture.errorLines.join("\n")).toMatch(/^secrets list:/);
+    expect(capture.logLines.join("\n")).not.toMatch(/local bootstrap/);
+  });
+
+  it("sync-uris finds a renamed item by ENV_NAME and leaves hand-set URLs unless --force", async () => {
+    const uriMap = buildAllVaultKeyUris(repoRoot());
+    const key = [...uriMap.keys()].find((k) => (uriMap.get(k) ?? []).length > 0);
+    expect(key).toBeTruthy();
+    const desired = uriMap.get(key);
+    writeVaultFile([
+      loginItem({
+        id: "item-renamed",
+        name: "Readable renamed item",
+        fields: [{ name: "ENV_NAME", value: key, type: 0 }],
+        login: {
+          username: "x",
+          password: "renamed-secret",
+          totp: null,
+          uris: [{ uri: "https://owner-set.example.test", match: null }],
+        },
+      }),
+    ]);
+    const vaultPath = join(root, "hdc-vault.enc");
+    writeVault(vaultPath, "pw", { HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass" });
+    const deps = makeDeps({ HDC_VAULT_PASSPHRASE: "pw", HDC_SECRET_BACKEND: "vaultwarden" });
+    deps.defaultVaultPath = () => vaultPath;
+    deps.existsSync = () => true;
+    const access = createVaultAccess(vaultDepsFromCli(deps));
+    const vwCli = {
+      env: deps.env,
+      log: deps.log,
+      error: deps.error,
+      warn: deps.warn,
+      readLineQuestion: deps.readLineQuestion,
+      spawnSync,
+    };
+    const kept = await syncVaultKeyUris(access, vwCli, { keyFilter: key, publicRoot: repoRoot() });
+    expect(kept.unchangedKeys).toContain(key);
+    expect(storedItems()[0].login.uris).toEqual([{ uri: "https://owner-set.example.test", match: null }]);
+
+    const forced = await syncVaultKeyUris(access, vwCli, {
+      keyFilter: key,
+      publicRoot: repoRoot(),
+      force: true,
+    });
+    expect(forced.updatedKeys).toContain(key);
+    expect(storedItems()[0].login.uris.map((u) => u.uri)).toEqual(desired);
   });
 });

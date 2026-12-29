@@ -1,5 +1,6 @@
 import { repoRoot } from "../paths.mjs";
 import {
+  bwCheckSecretKey,
   bwGetLoginUris,
   bwListItemNames,
   bwUpdateLoginUris,
@@ -63,6 +64,15 @@ export async function syncVaultKeyUris(access, vwCli, options = {}) {
 
   const { buildAllVaultKeyUris, vaultKeyUrisEqual } = await loadVaultKeyUris();
   const uriMap = buildAllVaultKeyUris(publicRoot, vwCli.env);
+  if (keyFilter) {
+    const resolved = bwCheckSecretKey(vwCli, session, keyFilter);
+    if (resolved.status === "ambiguous") {
+      throw new Error(
+        `Vaultwarden lookup for ${keyFilter} is ambiguous: ${resolved.items.join(", ")}`,
+      );
+    }
+  }
+
   /** @type {string[]} */
   const itemNames = bwListItemNames(vwCli, session).filter((name) =>
     keyFilter ? name === keyFilter : true,
@@ -102,6 +112,17 @@ export async function syncVaultKeyUris(access, vwCli, options = {}) {
       result.errorKeys.push(key);
       const msg = e instanceof Error ? e.message : String(e);
       vwCli.warn(`[hdc] vaultwarden: failed to read URIs for ${key}: ${msg}`);
+      continue;
+    }
+
+    const resolved = bwCheckSecretKey(vwCli, session, key);
+    const renamed = typeof resolved.name === "string" && resolved.name !== key;
+    // A renamed item may already have URLs the owner set by hand. Leave those
+    // unless --force. Empty URLs can still be filled.
+    if (!force && renamed && live.length > 0) {
+      result.unchanged += 1;
+      result.unchangedKeys.push(key);
+      vwCli.log(`[hdc] vaultwarden: unchanged ${key} (renamed item already has website URLs)`);
       continue;
     }
 

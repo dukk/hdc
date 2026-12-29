@@ -88,8 +88,9 @@ After [Vaultwarden is deployed](../../clumps/services/vaultwarden/README.md):
 - Each hdc secret is a **Login** item in the **HDC organization** (collection from `HDC_VAULTWARDEN_COLLECTION_ID`).
 - hdc finds an item by a **text** custom field named exactly `ENV_NAME` whose value is the env key (for example `HDC_PROXMOX_API_TOKEN`). A hidden field with that name is ignored. Field name and value are case-sensitive.
 - If no text `ENV_NAME` matches, hdc falls back to an exact **item name**. An item whose name equals the key but whose `ENV_NAME` is a different key does not match.
-- When one item has the field and another item still uses the key as its name, the field wins and hdc warns with both item names (never values).
-- Two items with the same `ENV_NAME`, or two items with the same name when no field matches, stop with an error that names the items.
+- When one item has the field and another item still uses the key as its name, the field wins and hdc warns with both item names (never values). Bulk read, `secrets list`, and `secrets list --check` use that same rule, so the leftover name is not reported as a duplicate.
+- Two items with the same `ENV_NAME`, or two items with the same name when no field matches, are ambiguous. A bulk read leaves that key out and warns once with the item names. Requesting the key (`secrets get`, `getSecret`, or `secrets set`) stops with an error that names the items. The key is not treated as missing, and hdc does not fill it from the local vault or create another item.
+- `secrets list` and `secrets list --check` warn, and name the item, when `ENV_NAME` is a hidden field, when the field value has leading or trailing spaces, or when one item has two `ENV_NAME` fields. Lookup still ignores a hidden field. A spaced value does not match the env key.
 - New items created by `secrets set` or `secrets push` get the item name and a text `ENV_NAME` field. Existing items are not given the field automatically. After you rename an item, keep `ENV_NAME` set to the env key.
 - The **password** field holds the secret value (username is set to the same key name for consistency on create). Updating a found item changes only the secret value and keeps the name, URLs, notes, username, TOTP, other custom fields, folder, collections, favourite flag, and password history.
 - Search stays inside the configured organization collection. Trash is ignored. A locked vault or a failed `bw` read is an error, not a missing item.
@@ -101,6 +102,8 @@ hdc secrets sync-uris --
 ```
 
 `secrets set` and `secrets push` attach URIs when creating an item and hdc can derive a URL for the key. Updating an existing item changes only the secret value. Re-run `secrets sync-uris` after nginx-waf or service URL changes.
+
+`secrets sync-uris` finds items by `ENV_NAME`, then by exact name, so a renamed item with `ENV_NAME` still matches its env key. If that renamed item already has website URLs, sync leaves them in place unless you pass `--force`. An empty URL list is still filled. A rename without `ENV_NAME` is looked up by the new name, so the env key is not found and sync skips it.
 
 Migrate existing local vault secrets in one step:
 

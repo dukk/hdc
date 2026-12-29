@@ -548,7 +548,9 @@ HDC_VAULTWARDEN_EMAIL or API key pair are set with HDC_SECRET_BACKEND auto or va
 ~/.hdc/vault.enc). Local-only bootstrap keys are labeled when listed from Vaultwarden mode.
 
 Vaultwarden rows show the resolved key, the item name, and ENV_NAME when that text field is set.
-Duplicate resolved keys are flagged. Secret values are never printed.
+Duplicate resolved keys are flagged. A leftover name that lost to ENV_NAME is listed and is not a duplicate.
+Warnings name items with a hidden ENV_NAME, a spaced ENV_NAME value, or two ENV_NAME fields.
+Secret values are never printed.
 
   --json    Print the same listing as JSON.
   --check   Read-only resolution report: field, name, missing, or ambiguous.
@@ -612,6 +614,7 @@ Usage:
   --dry-run   List URI updates without writing to Vaultwarden.
   --key       Sync one env key only (ENV_NAME field, then exact item name).
   --force     Overwrite URIs even when the item already has website URLs.
+              Without --force, a renamed item that already has URLs is left unchanged.
 
 Examples:
   ${c} secrets sync-uris --dry-run
@@ -910,6 +913,13 @@ async function cmdSecretsExport(deps, sub, rest) {
     includeBootstrap: parsed.includeBootstrap,
   });
   if (missing.length > 0) {
+    for (const key of missing) {
+      try {
+        await access.getSecret(key, { optional: true });
+      } catch (e) {
+        die(deps, `secrets ${sub}: ${/** @type {Error} */ (e).message}`);
+      }
+    }
     die(deps, `secrets ${sub}: unknown key(s): ${missing.join(", ")}`);
   }
   if (Object.keys(secrets).length === 0) {
@@ -1001,7 +1011,12 @@ async function cmdSecrets(deps, argv) {
     }
 
     if (check) {
-      const report = await access.checkSecretKeys(keys);
+      let report;
+      try {
+        report = await access.checkSecretKeys(keys);
+      } catch (e) {
+        die(deps, `secrets list --check: ${/** @type {Error} */ (e).message}`);
+      }
       if (json) {
         deps.log(JSON.stringify(report, null, 2));
       } else {
@@ -1018,7 +1033,12 @@ async function cmdSecrets(deps, argv) {
       return;
     }
 
-    const listed = await access.listSecretKeys();
+    let listed;
+    try {
+      listed = await access.listSecretKeys();
+    } catch (e) {
+      die(deps, `secrets list: ${/** @type {Error} */ (e).message}`);
+    }
     const { local, vaultwarden, entries, mode } = listed;
     if (json) {
       deps.log(

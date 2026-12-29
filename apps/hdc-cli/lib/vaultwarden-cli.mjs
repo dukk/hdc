@@ -329,6 +329,161 @@ function describeBwItem(item) {
 }
 
 /**
+ * @param {unknown} e
+ * @returns {boolean}
+ */
+export function isVaultwardenAmbiguityError(e) {
+  const msg = e instanceof Error ? e.message : String(e);
+  return msg.includes("is ambiguous");
+}
+
+/**
+ * @param {string} key
+ * @param {Array<Record<string, unknown>>} matches
+ * @param {"field" | "name"} kind
+ * @returns {string}
+ */
+function ambiguityMessage(key, matches, kind) {
+  const named = matches.map(describeBwItem).join(", ");
+  if (kind === "field") {
+    return `Vaultwarden lookup for ${key} is ambiguous: ${matches.length} items have ENV_NAME ${key}: ${named}`;
+  }
+  return `Vaultwarden lookup for ${key} is ambiguous: ${matches.length} items are named ${key}: ${named}`;
+}
+
+/**
+ * Resolve one key against live items. Does not warn or throw.
+ * A text `ENV_NAME` match wins over a different item whose name is the key.
+ *
+ * @param {Array<Record<string, unknown>>} items Already scoped, trash removed.
+ * @param {string} key
+ * @returns {{
+ *   status: "field" | "name" | "missing" | "ambiguous";
+ *   item: Record<string, unknown> | null;
+ *   matches: Array<Record<string, unknown>>;
+ *   ignoredNameMatches: Array<Record<string, unknown>>;
+ *   kind: "field" | "name" | null;
+ * }}
+ */
+export function resolveBwKeyLookup(items, key) {
+  const live = items.filter((it) => it && typeof it === "object" && !itemIsTrashed(it));
+  const fieldMatches = live.filter((it) => textEnvNameValues(it).includes(key));
+  if (fieldMatches.length > 1) {
+    return {
+      status: "ambiguous",
+      item: null,
+      matches: fieldMatches,
+      ignoredNameMatches: [],
+      kind: "field",
+    };
+  }
+  if (fieldMatches.length === 1) {
+    const winner = fieldMatches[0];
+    const ignoredNameMatches = live.filter((it) => it !== winner && it.name === key);
+    return {
+      status: "field",
+      item: winner,
+      matches: [winner],
+      ignoredNameMatches,
+      kind: "field",
+    };
+  }
+
+  const nameMatches = live.filter((it) => {
+    if (it.name !== key) return false;
+    const envNames = textEnvNameValues(it);
+    if (envNames.length === 0) return true;
+    return envNames.includes(key);
+  });
+  if (nameMatches.length > 1) {
+    return {
+      status: "ambiguous",
+      item: null,
+      matches: nameMatches,
+      ignoredNameMatches: [],
+      kind: "name",
+    };
+  }
+  if (nameMatches.length === 1) {
+    return {
+      status: "name",
+      item: nameMatches[0],
+      matches: nameMatches,
+      ignoredNameMatches: [],
+      kind: "name",
+    };
+  }
+  return {
+    status: "missing",
+    item: null,
+    matches: [],
+    ignoredNameMatches: [],
+    kind: null,
+  };
+}
+
+/**
+ * One index for finder, bulk read, listing, and check.
+ * @param {Array<Record<string, unknown>>} items
+ * @returns {{
+ *   live: Array<Record<string, unknown>>;
+ *   byKey: Map<string, ReturnType<typeof resolveBwKeyLookup>>;
+ * }}
+ */
+export function buildBwSecretIndex(items) {
+  const live = items.filter((it) => it && typeof it === "object" && !itemIsTrashed(it));
+  /** @type {Set<string>} */
+  const keys = new Set();
+  for (const item of live) {
+    for (const value of textEnvNameValues(item)) {
+      if (value) keys.add(value);
+    }
+    if (typeof item.name === "string" && item.name) keys.add(item.name);
+  }
+  /** @type {Map<string, ReturnType<typeof resolveBwKeyLookup>>} */
+  const byKey = new Map();
+  for (const key of keys) byKey.set(key, resolveBwKeyLookup(live, key));
+  return { live, byKey };
+}
+
+/**
+ * Warn about ENV_NAME fields that lookup ignores or that are easy to mistype.
+ * Does not print secret values.
+ * @param {VaultwardenCliDeps} deps
+ * @param {Array<Record<string, unknown>>} items
+ */
+export function warnBwEnvNameFieldIssues(deps, items) {
+  for (const item of items) {
+    if (!item || typeof item !== "object" || itemIsTrashed(item)) continue;
+    const fields = Array.isArray(item.fields) ? item.fields : [];
+    /** @type {Array<Record<string, unknown>>} */
+    const envFields = [];
+    for (const field of fields) {
+      if (!field || typeof field !== "object" || Array.isArray(field)) continue;
+      const row = /** @type {Record<string, unknown>} */ (field);
+      if (row.name === BW_ENV_NAME_FIELD) envFields.push(row);
+    }
+    if (envFields.length > 1) {
+      deps.warn(
+        `[hdc] vaultwarden: ${describeBwItem(item)} has ${envFields.length} ENV_NAME fields`,
+      );
+    }
+    for (const row of envFields) {
+      if (row.type !== BW_FIELD_TYPE_TEXT) {
+        deps.warn(
+          `[hdc] vaultwarden: ${describeBwItem(item)} has a hidden ENV_NAME field; lookup ignores it`,
+        );
+      }
+      if (typeof row.value === "string" && row.value !== row.value.trim()) {
+        deps.warn(
+          `[hdc] vaultwarden: ${describeBwItem(item)} ENV_NAME value has leading or trailing spaces`,
+        );
+      }
+    }
+  }
+}
+
+/**
  * Shared item lookup. A text custom field `ENV_NAME` whose value equals `key` wins.
  * Name fallback applies only when the item has no text `ENV_NAME`, or that field equals `key`.
  * An item whose name equals `key` but whose `ENV_NAME` is a different key does not match.
@@ -339,36 +494,18 @@ function describeBwItem(item) {
  * @returns {{ item: Record<string, unknown> | null; via: "field" | "name" | null }}
  */
 export function findBwItemByKey(deps, items, key) {
-  const live = items.filter((it) => it && typeof it === "object" && !itemIsTrashed(it));
-  const fieldMatches = live.filter((it) => textEnvNameValues(it).includes(key));
-  if (fieldMatches.length > 1) {
-    throw new Error(
-      `Vaultwarden lookup for ${key} is ambiguous: ${fieldMatches.length} items have ENV_NAME ${key}: ${fieldMatches.map(describeBwItem).join(", ")}`,
+  const resolved = resolveBwKeyLookup(items, key);
+  if (resolved.status === "ambiguous") {
+    throw new Error(ambiguityMessage(key, resolved.matches, resolved.kind === "name" ? "name" : "field"));
+  }
+  if (resolved.status === "field" && resolved.item && resolved.ignoredNameMatches.length > 0) {
+    deps.warn(
+      `[hdc] vaultwarden: ${key} matches ENV_NAME on ${describeBwItem(resolved.item)}; ignoring name match ${resolved.ignoredNameMatches.map(describeBwItem).join(", ")}`,
     );
   }
-  if (fieldMatches.length === 1) {
-    const winner = fieldMatches[0];
-    const nameMatches = live.filter((it) => it !== winner && it.name === key);
-    if (nameMatches.length > 0) {
-      deps.warn(
-        `[hdc] vaultwarden: ${key} matches ENV_NAME on ${describeBwItem(winner)}; ignoring name match ${nameMatches.map(describeBwItem).join(", ")}`,
-      );
-    }
-    return { item: winner, via: "field" };
+  if (resolved.status === "field" || resolved.status === "name") {
+    return { item: resolved.item, via: resolved.status };
   }
-
-  const nameMatches = live.filter((it) => {
-    if (it.name !== key) return false;
-    const envNames = textEnvNameValues(it);
-    if (envNames.length === 0) return true;
-    return envNames.includes(key);
-  });
-  if (nameMatches.length > 1) {
-    throw new Error(
-      `Vaultwarden lookup for ${key} is ambiguous: ${nameMatches.length} items are named ${key}: ${nameMatches.map(describeBwItem).join(", ")}`,
-    );
-  }
-  if (nameMatches.length === 1) return { item: nameMatches[0], via: "name" };
   return { item: null, via: null };
 }
 
@@ -891,13 +1028,38 @@ function parseBwItemList(stdout) {
 }
 
 /**
+ * Key this item is listed under. A leftover name that lost to an ENV_NAME match
+ * still shows the name, but it is not treated as a duplicate of the winning key.
  * @param {Record<string, unknown>} item
+ * @param {ReturnType<typeof buildBwSecretIndex>} index
  * @returns {string}
  */
-function resolvedSecretKey(item) {
-  const envName = textEnvNameOf(item);
-  if (envName) return envName;
-  return typeof item.name === "string" ? item.name : "";
+function listingKeyForItem(item, index) {
+  for (const value of textEnvNameValues(item)) {
+    const resolved = index.byKey.get(value);
+    if (!resolved) continue;
+    if (resolved.item === item) return value;
+    if (resolved.status === "ambiguous" && resolved.matches.includes(item)) return value;
+  }
+  const name = typeof item.name === "string" ? item.name : "";
+  if (!name) return textEnvNameOf(item) ?? "";
+  const byName = index.byKey.get(name);
+  if (byName && (byName.item === item || (byName.status === "ambiguous" && byName.matches.includes(item)))) {
+    return name;
+  }
+  return name;
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @param {string} key
+ * @param {ReturnType<typeof buildBwSecretIndex>} index
+ * @returns {boolean}
+ */
+function listingItemIsDuplicate(item, key, index) {
+  if (!key) return false;
+  const resolved = index.byKey.get(key);
+  return Boolean(resolved && resolved.status === "ambiguous" && resolved.matches.includes(item));
 }
 
 /**
@@ -1227,14 +1389,15 @@ export function bwUpdateLoginUris(deps, session, itemName, uris) {
  * @returns {string[]}
  */
 export function bwListItemNames(deps, session) {
-  const entries = bwListOrgItemEntries(deps, session);
-  const keys = entries.map((e) => e.key).filter((n) => n.length > 0);
-  const dup = keys.find((k, i) => keys.indexOf(k) !== i);
-  if (dup) {
-    const names = entries.filter((e) => e.key === dup).map((e) => `${JSON.stringify(e.name)} (${e.id})`);
-    throw new Error(`Vaultwarden lookup for ${dup} is ambiguous: ${names.join(", ")}`);
+  const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
+  const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
+  const index = buildBwSecretIndex(items);
+  /** @type {string[]} */
+  const keys = [];
+  for (const [key, resolved] of index.byKey) {
+    if (resolved.status === "field" || resolved.status === "name") keys.push(key);
   }
-  return [...new Set(keys)].sort();
+  return keys.sort();
 }
 
 /**
@@ -1246,22 +1409,25 @@ export function bwListItemNames(deps, session) {
 export function bwListOrgItemEntries(deps, session) {
   const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
   const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
-  const rows = items.map((it) => ({
-    id: /** @type {string} */ (it.id),
-    name: typeof it.name === "string" ? it.name : "",
-    envName: textEnvNameOf(it),
-    key: resolvedSecretKey(it),
-    duplicate: false,
-  }));
-  /** @type {Map<string, number>} */
-  const counts = new Map();
-  for (const row of rows) {
-    if (!row.key) continue;
-    counts.set(row.key, (counts.get(row.key) ?? 0) + 1);
+  const index = buildBwSecretIndex(items);
+  warnBwEnvNameFieldIssues(deps, index.live);
+  for (const [key, resolved] of index.byKey) {
+    if (resolved.status === "field" && resolved.item && resolved.ignoredNameMatches.length > 0) {
+      deps.warn(
+        `[hdc] vaultwarden: ${key} matches ENV_NAME on ${describeBwItem(resolved.item)}; ignoring name match ${resolved.ignoredNameMatches.map(describeBwItem).join(", ")}`,
+      );
+    }
   }
-  for (const row of rows) {
-    row.duplicate = Boolean(row.key && (counts.get(row.key) ?? 0) > 1);
-  }
+  const rows = items.map((it) => {
+    const key = listingKeyForItem(it, index);
+    return {
+      id: /** @type {string} */ (it.id),
+      name: typeof it.name === "string" ? it.name : "",
+      envName: textEnvNameOf(it),
+      key,
+      duplicate: listingItemIsDuplicate(it, key, index),
+    };
+  });
   return rows.sort((a, b) => a.key.localeCompare(b.key) || a.name.localeCompare(b.name));
 }
 
@@ -1275,39 +1441,26 @@ export function bwListOrgItemEntries(deps, session) {
 export function bwCheckSecretKey(deps, session, key) {
   const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
   const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
-  try {
-    const found = findBwItemByKey(deps, items, key);
-    if (!found.item || !found.via) {
-      return { key, status: "missing", name: null, envName: null, items: [] };
-    }
-    return {
-      key,
-      status: found.via,
-      name: typeof found.item.name === "string" ? found.item.name : null,
-      envName: textEnvNameOf(found.item),
-      items: [describeBwItem(found.item)],
-    };
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    if (!msg.includes("ambiguous")) throw e;
-    const live = items.filter((it) => !itemIsTrashed(it));
-    const fieldMatches = live.filter((it) => textEnvNameValues(it).includes(key));
-    const pool =
-      fieldMatches.length > 1
-        ? fieldMatches
-        : live.filter((it) => {
-            if (it.name !== key) return false;
-            const envNames = textEnvNameValues(it);
-            return envNames.length === 0 || envNames.includes(key);
-          });
+  const resolved = resolveBwKeyLookup(items, key);
+  if (resolved.status === "ambiguous") {
     return {
       key,
       status: "ambiguous",
       name: null,
       envName: null,
-      items: pool.map(describeBwItem),
+      items: resolved.matches.map(describeBwItem),
     };
   }
+  if (!resolved.item || (resolved.status !== "field" && resolved.status !== "name")) {
+    return { key, status: "missing", name: null, envName: null, items: [] };
+  }
+  return {
+    key,
+    status: resolved.status,
+    name: typeof resolved.item.name === "string" ? resolved.item.name : null,
+    envName: textEnvNameOf(resolved.item),
+    items: [describeBwItem(resolved.item)],
+  };
 }
 
 /**
@@ -1336,28 +1489,47 @@ export function bwDeleteItem(deps, session, itemName) {
  * @returns {Record<string, string>}
  */
 export function bwReadOrgSecrets(deps, session) {
+  return bwReadOrgSecretsDetailed(deps, session).secrets;
+}
+
+/**
+ * Bulk read that leaves ambiguous keys out and names them once.
+ * Requesting an omitted key still throws through the shared finder.
+ *
+ * @param {VaultwardenCliDeps} deps
+ * @param {string} session
+ * @returns {{ secrets: Record<string, string>; ambiguousKeys: string[] }}
+ */
+export function bwReadOrgSecretsDetailed(deps, session) {
   const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
   const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
+  const index = buildBwSecretIndex(items);
   /** @type {Record<string, string>} */
-  const out = {};
-  /** @type {Map<string, string>} */
-  const seen = new Map();
-  for (const item of items) {
-    const key = resolvedSecretKey(item);
-    if (!key) continue;
-    if (seen.has(key)) {
-      throw new Error(
-        `Vaultwarden lookup for ${key} is ambiguous: ${seen.get(key)}, ${describeBwItem(item)}`,
+  const secrets = {};
+  /** @type {string[]} */
+  const ambiguousKeys = [];
+  for (const [key, resolved] of index.byKey) {
+    if (resolved.status === "field" && resolved.item && resolved.ignoredNameMatches.length > 0) {
+      deps.warn(
+        `[hdc] vaultwarden: ${key} matches ENV_NAME on ${describeBwItem(resolved.item)}; ignoring name match ${resolved.ignoredNameMatches.map(describeBwItem).join(", ")}`,
       );
     }
-    seen.set(key, describeBwItem(item));
-    let val = extractSecretFromBwItem(item);
-    if (val === null && typeof item.id === "string") {
+    if (resolved.status === "ambiguous") {
+      ambiguousKeys.push(key);
+      deps.warn(
+        `[hdc] vaultwarden: ${ambiguityMessage(key, resolved.matches, resolved.kind === "name" ? "name" : "field")}; leaving ${key} out of the bulk read`,
+      );
+      continue;
+    }
+    if (!resolved.item || (resolved.status !== "field" && resolved.status !== "name")) continue;
+    let val = extractSecretFromBwItem(resolved.item);
+    if (val === null && typeof resolved.item.id === "string") {
       val = bwGetPassword(deps, session, key);
     }
-    if (typeof val === "string" && val.length > 0) out[key] = val;
+    if (typeof val === "string" && val.length > 0) secrets[key] = val;
   }
-  return out;
+  ambiguousKeys.sort();
+  return { secrets, ambiguousKeys };
 }
 
 /**
