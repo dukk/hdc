@@ -9,7 +9,6 @@ import {
   rebootRequestedFromFlags,
   resolveRebootAfterResourceApply,
 } from "hdc/clump/infrastructure/proxmox/lib/proxmox-guest-resources.mjs";
-import * as lxcStart from "hdc/clump/infrastructure/proxmox/lib/proxmox-lxc-start.mjs";
 import * as pveHttp from "hdc/clump/infrastructure/proxmox/lib/pve-http.mjs";
 
 const apiOpts = {
@@ -208,41 +207,76 @@ describe("proxmox-guest-resources", () => {
   describe("applyLxcGuestResources", () => {
     beforeEach(() => {
       vi.spyOn(pveHttp, "pveJsonRequest");
-      vi.spyOn(lxcStart, "getLxcRuntimeStatus");
-      vi.spyOn(lxcStart, "startLxc").mockResolvedValue(undefined);
     });
 
     afterEach(() => {
       vi.restoreAllMocks();
     });
 
-    it("stops running CT before PUT when sizing changes", async () => {
-      vi.mocked(lxcStart.getLxcRuntimeStatus)
-        .mockResolvedValueOnce("running")
-        .mockResolvedValueOnce("stopped")
-        .mockResolvedValueOnce("running");
-      vi.mocked(pveHttp.pveJsonRequest).mockImplementation(async (method, _base, path) => {
+    it("writes config once on a running CT and reads back stored config and maxmem", async () => {
+      const state = {
+        memory: 512,
+        cores: 1,
+        status: "running",
+        mem: 200 * 1024 * 1024,
+        maxmem: 512 * 1024 * 1024,
+      };
+      /** @type {{ method: string, path: string, body?: string }[]} */
+      const calls = [];
+      vi.mocked(pveHttp.pveJsonRequest).mockImplementation(async (method, _base, path, _auth, _reject, formBody) => {
+        calls.push({ method, path, body: formBody });
         if (method === "GET" && path.endsWith("/config")) {
-          return { data: { memory: 512, cores: 1 } };
+          return { data: { memory: state.memory, cores: state.cores } };
         }
-        if (method === "POST" && path.endsWith("/status/stop")) {
-          return { data: "UPID:hypervisor-a:0001:stop" };
+        if (method === "GET" && path.endsWith("/pending")) {
+          return { data: [] };
+        }
+        if (method === "GET" && path.endsWith("/status/current")) {
+          return { data: { status: state.status, mem: state.mem, maxmem: state.maxmem } };
+        }
+        if (method === "PUT" && path.endsWith("/config")) {
+          const params = new URLSearchParams(formBody ?? "");
+          if (params.has("memory")) state.memory = Number(params.get("memory"));
+          if (params.has("cores")) state.cores = Number(params.get("cores"));
+          state.maxmem = state.memory * 1024 * 1024;
+          return { data: null };
         }
         return {};
       });
-      vi.spyOn(pveHttp, "waitForPveTask").mockResolvedValue(undefined);
 
-      const result = await applyLxcGuestResources(apiOpts);
-      expect(result.changed).toBe(true);
-      expect(pveHttp.pveJsonRequest).toHaveBeenCalledWith(
-        "POST",
-        apiOpts.apiBase,
-        "/nodes/hypervisor-a/lxc/200/status/stop",
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
+      const result = await applyLxcGuestResources({
+        ...apiOpts,
+        readbackAttempts: 3,
+        readbackDelayMs: 0,
+      });
+
+      const configWrites = calls.filter((c) => c.method === "PUT" && c.path.endsWith("/config"));
+      const powerCalls = calls.filter(
+        (c) =>
+          c.method === "POST" &&
+          (c.path.endsWith("/status/stop") ||
+            c.path.endsWith("/status/shutdown") ||
+            c.path.endsWith("/status/start") ||
+            c.path.endsWith("/status/reboot")),
       );
-      expect(lxcStart.startLxc).toHaveBeenCalled();
+      const putIndex = calls.findIndex((c) => c.method === "PUT" && c.path.endsWith("/config"));
+      const readback = calls.slice(putIndex + 1);
+
+      expect(result.changed).toBe(true);
+      expect(result.live).toBe(true);
+      expect(configWrites).toHaveLength(1);
+      expect(configWrites[0].path).toBe("/nodes/hypervisor-a/lxc/200/config");
+      expect(configWrites[0].body).toContain("memory=4096");
+      expect(configWrites[0].body).toContain("cores=4");
+      expect(powerCalls).toEqual([]);
+      expect(putIndex).toBeGreaterThanOrEqual(0);
+      expect(readback.some((c) => c.method === "GET" && c.path.endsWith("/config"))).toBe(true);
+      expect(readback.some((c) => c.method === "GET" && c.path.endsWith("/pending"))).toBe(true);
+      expect(readback.some((c) => c.method === "GET" && c.path.endsWith("/status/current"))).toBe(true);
+      expect(state.memory).toBe(4096);
+      expect(state.cores).toBe(4);
+      expect(state.status).toBe("running");
+      expect(state.maxmem).toBe(4096 * 1024 * 1024);
     });
   });
 });
