@@ -17,8 +17,14 @@ let processBwOrganizationId = null;
 /** @type {string | null} */
 let processBwCollectionId = null;
 
-/** @type {Array<{ id: string; name: string; organizationId?: string }> | null} */
+/** @type {Array<{ id: string; name: string; organizationId?: string; envName: string | null }> | null} */
 let processBwOrgItems = null;
+
+/** Custom field that stores the hdc env key after an item is renamed. */
+export const BW_ENV_NAME_FIELD = "ENV_NAME";
+
+/** Bitwarden custom field type for a visible text field. Hidden fields are type 1. */
+const BW_FIELD_TYPE_TEXT = 0;
 
 /** Full cipher objects from the last `list items` call (passwords when vault is unlocked). */
 /** @type {Array<Record<string, unknown>> | null} */
@@ -118,7 +124,8 @@ function windowsBwExeCandidates(env) {
 
 /**
  * Quote one argument for `cmd.exe /d /s /c` (used only when bw is a .cmd/.bat shim).
- * Secrets never reach here: passwords go via BW_PASSWORD / --passwordenv, API keys via env.
+ * Secrets never reach here: passwords go via BW_PASSWORD / --passwordenv, API keys via env,
+ * and encoded item JSON (which includes the secret) is passed on stdin.
  * @param {string} arg
  */
 export function quoteCmdArg(arg) {
@@ -268,6 +275,104 @@ function bwEncodeJson(deps, value) {
 }
 
 /**
+ * Drop the in-process item listing so the next read sees writes.
+ */
+function clearBwItemCache() {
+  processBwOrgItems = null;
+  processBwOrgFullItems = null;
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @returns {boolean}
+ */
+function itemIsTrashed(item) {
+  return item.deletedDate != null && item.deletedDate !== "";
+}
+
+/**
+ * Text `ENV_NAME` values on an item. Hidden or other field types with that name are ignored.
+ * @param {Record<string, unknown>} item
+ * @returns {string[]}
+ */
+export function textEnvNameValues(item) {
+  const fields = Array.isArray(item.fields) ? item.fields : [];
+  /** @type {string[]} */
+  const out = [];
+  for (const field of fields) {
+    if (!field || typeof field !== "object" || Array.isArray(field)) continue;
+    const row = /** @type {Record<string, unknown>} */ (field);
+    if (row.name !== BW_ENV_NAME_FIELD) continue;
+    if (row.type !== BW_FIELD_TYPE_TEXT) continue;
+    if (typeof row.value === "string") out.push(row.value);
+  }
+  return out;
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @returns {string | null}
+ */
+export function textEnvNameOf(item) {
+  const values = textEnvNameValues(item);
+  return values.length > 0 ? values[0] : null;
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @returns {string}
+ */
+function describeBwItem(item) {
+  const name = typeof item.name === "string" ? item.name : "";
+  const id = typeof item.id === "string" ? item.id : "";
+  return id ? `${JSON.stringify(name)} (${id})` : JSON.stringify(name);
+}
+
+/**
+ * Shared item lookup. A text custom field `ENV_NAME` whose value equals `key` wins.
+ * Name fallback applies only when the item has no text `ENV_NAME`, or that field equals `key`.
+ * An item whose name equals `key` but whose `ENV_NAME` is a different key does not match.
+ *
+ * @param {VaultwardenCliDeps} deps
+ * @param {Array<Record<string, unknown>>} items Already scoped, trash removed.
+ * @param {string} key
+ * @returns {{ item: Record<string, unknown> | null; via: "field" | "name" | null }}
+ */
+export function findBwItemByKey(deps, items, key) {
+  const live = items.filter((it) => it && typeof it === "object" && !itemIsTrashed(it));
+  const fieldMatches = live.filter((it) => textEnvNameValues(it).includes(key));
+  if (fieldMatches.length > 1) {
+    throw new Error(
+      `Vaultwarden lookup for ${key} is ambiguous: ${fieldMatches.length} items have ENV_NAME ${key}: ${fieldMatches.map(describeBwItem).join(", ")}`,
+    );
+  }
+  if (fieldMatches.length === 1) {
+    const winner = fieldMatches[0];
+    const nameMatches = live.filter((it) => it !== winner && it.name === key);
+    if (nameMatches.length > 0) {
+      deps.warn(
+        `[hdc] vaultwarden: ${key} matches ENV_NAME on ${describeBwItem(winner)}; ignoring name match ${nameMatches.map(describeBwItem).join(", ")}`,
+      );
+    }
+    return { item: winner, via: "field" };
+  }
+
+  const nameMatches = live.filter((it) => {
+    if (it.name !== key) return false;
+    const envNames = textEnvNameValues(it);
+    if (envNames.length === 0) return true;
+    return envNames.includes(key);
+  });
+  if (nameMatches.length > 1) {
+    throw new Error(
+      `Vaultwarden lookup for ${key} is ambiguous: ${nameMatches.length} items are named ${key}: ${nameMatches.map(describeBwItem).join(", ")}`,
+    );
+  }
+  if (nameMatches.length === 1) return { item: nameMatches[0], via: "name" };
+  return { item: null, via: null };
+}
+
+/**
  * @param {VaultwardenCliDeps} deps
  * @param {string} session
  * @param {string} itemId
@@ -338,10 +443,12 @@ function bwUpdateLoginItem(deps, session, itemId, patch) {
   if (Array.isArray(patch.uris)) login.uris = normalizeLoginUris(patch.uris);
   item.login = login;
   const encoded = bwEncodeJson(deps, item);
-  const r = spawnBw(deps, ["edit", "item", itemId, encoded], { capture: true, session });
+  // Encoded JSON includes the secret. Pass it on stdin, never on argv (also safe for Windows .cmd shims).
+  const r = spawnBw(deps, ["edit", "item", itemId], { capture: true, session, stdin: encoded });
   if (!r.ok) {
     throw new Error(`bw edit item failed: ${r.stderr || r.stdout || "unknown error"}`);
   }
+  clearBwItemCache();
 }
 
 /**
@@ -366,6 +473,7 @@ function bwCreateOrgLoginItem(deps, session, opts) {
     collectionIds: [opts.collectionId],
     type: 1,
     name: opts.name,
+    fields: [{ name: BW_ENV_NAME_FIELD, value: opts.name, type: BW_FIELD_TYPE_TEXT }],
     login: {
       uris: normalizeLoginUris(opts.uris ?? []),
       username: opts.name,
@@ -375,10 +483,11 @@ function bwCreateOrgLoginItem(deps, session, opts) {
   };
 
   const encoded = bwEncodeJson(deps, item);
-  const r = spawnBw(deps, ["create", "item", encoded], { capture: true, session });
+  const r = spawnBw(deps, ["create", "item"], { capture: true, session, stdin: encoded });
   if (!r.ok) {
     throw new Error(`bw create item failed for ${opts.name}: ${r.stderr || r.stdout || "unknown error"}`);
   }
+  clearBwItemCache();
 
   try {
     const created = JSON.parse(r.stdout);
@@ -768,12 +877,43 @@ async function ensureBwUnlockedInner(deps, readLocalSecret, writeLocalSecret) {
  */
 function parseBwItemList(stdout) {
   if (!stdout) return [];
+  let items;
   try {
-    const items = JSON.parse(stdout);
-    return Array.isArray(items) ? items : [];
-  } catch {
-    return [];
+    items = JSON.parse(stdout);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new Error(`bw list items returned invalid JSON: ${msg}`);
   }
+  if (!Array.isArray(items)) {
+    throw new Error("bw list items returned unexpected data");
+  }
+  return items;
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @returns {string}
+ */
+function resolvedSecretKey(item) {
+  const envName = textEnvNameOf(item);
+  if (envName) return envName;
+  return typeof item.name === "string" ? item.name : "";
+}
+
+/**
+ * Keep the collection listing already requested with `--collectionid`.
+ * Drop trash and items that name a different organization or collection.
+ * @param {Record<string, unknown>} item
+ * @param {string} organizationId
+ * @param {string} collectionId
+ */
+function itemInOrgCollection(item, organizationId, collectionId) {
+  if (!item || typeof item !== "object") return false;
+  if (typeof item.name !== "string" || typeof item.id !== "string") return false;
+  if (itemIsTrashed(item)) return false;
+  if (item.organizationId !== organizationId) return false;
+  if (Array.isArray(item.collectionIds) && !item.collectionIds.includes(collectionId)) return false;
+  return true;
 }
 
 /**
@@ -786,22 +926,16 @@ function parseBwItemList(stdout) {
 function bwFetchOrgFullItems(deps, session, organizationId, collectionId) {
   if (processBwOrgFullItems) return processBwOrgFullItems;
   const r = spawnBw(deps, ["list", "items", "--collectionid", collectionId], { capture: true, session });
-  if (!r.ok || !r.stdout) {
-    processBwOrgFullItems = [];
-    processBwOrgItems = [];
-    return processBwOrgFullItems;
+  if (!r.ok) {
+    throw new Error(`bw list items failed: ${r.stderr || r.stdout || "unknown error"}`);
   }
   const items = parseBwItemList(r.stdout);
-  processBwOrgFullItems = items.filter((it) => {
-    if (!it || typeof it !== "object" || typeof it.name !== "string" || typeof it.id !== "string") {
-      return false;
-    }
-    return it.organizationId === organizationId;
-  });
+  processBwOrgFullItems = items.filter((it) => itemInOrgCollection(it, organizationId, collectionId));
   processBwOrgItems = processBwOrgFullItems.map((it) => ({
     id: /** @type {string} */ (it.id),
     name: /** @type {string} */ (it.name),
     organizationId: typeof it.organizationId === "string" ? it.organizationId : undefined,
+    envName: textEnvNameOf(it),
   }));
   return processBwOrgFullItems;
 }
@@ -828,8 +962,7 @@ function bwListOrgItems(deps, session, organizationId, collectionId) {
 function bwFindOrgFullItem(deps, session, itemName, organizationId) {
   const { collectionId } = resolveBwOrgContext(deps, session);
   const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
-  const exact = items.find((it) => it.name === itemName);
-  return exact ?? null;
+  return findBwItemByKey(deps, items, itemName).item;
 }
 
 /**
@@ -840,21 +973,20 @@ function bwFindOrgFullItem(deps, session, itemName, organizationId) {
  */
 function bwFindItemId(deps, session, itemName, organizationId) {
   if (organizationId) {
-    const { collectionId } = resolveBwOrgContext(deps, session);
-    const items = bwListOrgItems(deps, session, organizationId, collectionId);
-    const exact = items.find((it) => it.name === itemName);
-    return exact ? exact.id : null;
+    const item = bwFindOrgFullItem(deps, session, itemName, organizationId);
+    return item && typeof item.id === "string" ? item.id : null;
   }
-  /** @type {string[]} */
-  const args = ["list", "items", "--search", itemName];
-  const r = spawnBw(deps, args, { capture: true, session });
-  if (!r.ok) return null;
-  const items = parseBwItemList(r.stdout);
-  const exact = items.find((it) => {
-    if (!it || typeof it !== "object" || it.name !== itemName || typeof it.id !== "string") return false;
+  const r = spawnBw(deps, ["list", "items", "--search", itemName], { capture: true, session });
+  if (!r.ok) {
+    throw new Error(`bw list items failed: ${r.stderr || r.stdout || "unknown error"}`);
+  }
+  const items = parseBwItemList(r.stdout).filter((it) => {
+    if (!it || typeof it !== "object" || typeof it.id !== "string") return false;
+    if (itemIsTrashed(it)) return false;
     return !it.organizationId;
   });
-  return exact && typeof exact.id === "string" ? exact.id : null;
+  const found = findBwItemByKey(deps, items, itemName).item;
+  return found && typeof found.id === "string" ? found.id : null;
 }
 
 /**
@@ -874,6 +1006,7 @@ function bwAssignItemToCollection(deps, session, itemId, organizationId, collect
   if (!r.ok) {
     throw new Error(`bw edit item-collections failed: ${r.stderr || r.stdout || "unknown error"}`);
   }
+  clearBwItemCache();
 }
 
 /**
@@ -889,6 +1022,7 @@ function bwMoveItemToOrg(deps, session, itemId, organizationId, collectionId) {
   if (!r.ok) {
     throw new Error(`bw move failed: ${r.stderr || r.stdout || "unknown error"}`);
   }
+  clearBwItemCache();
 }
 
 /**
@@ -940,21 +1074,17 @@ export function bwGetPassword(deps, session, itemName) {
   if (r.ok && r.stdout.length > 0) return r.stdout;
   if (!r.ok) {
     const msg = (r.stderr || r.stdout || "").toLowerCase();
-    if (msg.includes("not found") || msg.includes("multiple objects")) return null;
+    if (msg.includes("multiple objects") || msg.includes("more than one")) {
+      throw new Error(
+        `bw get password failed for ${itemName}: multiple items matched (${r.stderr || r.stdout})`,
+      );
+    }
     if (msg.includes("no password available")) {
-      try {
-        return extractSecretFromBwItem(bwGetItem(deps, session, itemId));
-      } catch {
-        return null;
-      }
+      return extractSecretFromBwItem(bwGetItem(deps, session, itemId));
     }
     throw new Error(`bw get password failed for ${itemName}: ${r.stderr || r.stdout || "unknown error"}`);
   }
-  try {
-    return extractSecretFromBwItem(bwGetItem(deps, session, itemId));
-  } catch {
-    return null;
-  }
+  return extractSecretFromBwItem(bwGetItem(deps, session, itemId));
 }
 
 /**
@@ -970,17 +1100,14 @@ export function bwGetLoginCredentials(deps, session, itemName) {
   if (cachedItem) {
     const fromList = extractLoginCredentialsFromBwItem(cachedItem);
     if (fromList) return fromList;
+    if (cachedItem.login && typeof cachedItem.login === "object") return null;
   }
   const itemId =
     cachedItem && typeof cachedItem.id === "string"
       ? cachedItem.id
       : bwFindItemId(deps, session, itemName, organizationId);
   if (!itemId) return null;
-  try {
-    return extractLoginCredentialsFromBwItem(bwGetItem(deps, session, itemId));
-  } catch {
-    return null;
-  }
+  return extractLoginCredentialsFromBwItem(bwGetItem(deps, session, itemId));
 }
 
 /**
@@ -1016,16 +1143,14 @@ export function bwSetPassword(deps, session, itemName, value, opts = {}) {
   const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
   const uris = Array.isArray(opts.uris) ? opts.uris : undefined;
 
-  processBwOrgFullItems = null;
-  processBwOrgItems = null;
+  clearBwItemCache();
 
   const orgItemId = bwFindItemId(deps, session, itemName, organizationId);
   if (orgItemId) {
     try {
-      /** @type {{ password: string; uris?: string[] }} */
-      const patch = { password: value };
-      if (uris) patch.uris = uris;
-      bwUpdateLoginItem(deps, session, orgItemId, patch);
+      // Update the secret only. Name, URLs, notes, username, TOTP, fields, folder,
+      // collections, favourite, and password history stay on the full item JSON.
+      bwUpdateLoginItem(deps, session, orgItemId, { password: value });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       throw new Error(`bw edit item failed for ${itemName}: ${msg}`);
@@ -1037,10 +1162,7 @@ export function bwSetPassword(deps, session, itemName, value, opts = {}) {
   if (personalItemId) {
     bwMoveItemToOrg(deps, session, personalItemId, organizationId, collectionId);
     try {
-      /** @type {{ password: string; uris?: string[] }} */
-      const patch = { password: value };
-      if (uris) patch.uris = uris;
-      bwUpdateLoginItem(deps, session, personalItemId, patch);
+      bwUpdateLoginItem(deps, session, personalItemId, { password: value });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       throw new Error(`bw edit item failed for ${itemName}: ${msg}`);
@@ -1105,11 +1227,87 @@ export function bwUpdateLoginUris(deps, session, itemName, uris) {
  * @returns {string[]}
  */
 export function bwListItemNames(deps, session) {
+  const entries = bwListOrgItemEntries(deps, session);
+  const keys = entries.map((e) => e.key).filter((n) => n.length > 0);
+  const dup = keys.find((k, i) => keys.indexOf(k) !== i);
+  if (dup) {
+    const names = entries.filter((e) => e.key === dup).map((e) => `${JSON.stringify(e.name)} (${e.id})`);
+    throw new Error(`Vaultwarden lookup for ${dup} is ambiguous: ${names.join(", ")}`);
+  }
+  return [...new Set(keys)].sort();
+}
+
+/**
+ * Organization collection items with the resolved hdc key. Never includes secret values.
+ * @param {VaultwardenCliDeps} deps
+ * @param {string} session
+ * @returns {Array<{ id: string; name: string; envName: string | null; key: string; duplicate: boolean }>}
+ */
+export function bwListOrgItemEntries(deps, session) {
   const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
-  return bwListOrgItems(deps, session, organizationId, collectionId)
-    .map((it) => it.name)
-    .filter((n) => n.length > 0)
-    .sort();
+  const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
+  const rows = items.map((it) => ({
+    id: /** @type {string} */ (it.id),
+    name: typeof it.name === "string" ? it.name : "",
+    envName: textEnvNameOf(it),
+    key: resolvedSecretKey(it),
+    duplicate: false,
+  }));
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const row of rows) {
+    if (!row.key) continue;
+    counts.set(row.key, (counts.get(row.key) ?? 0) + 1);
+  }
+  for (const row of rows) {
+    row.duplicate = Boolean(row.key && (counts.get(row.key) ?? 0) > 1);
+  }
+  return rows.sort((a, b) => a.key.localeCompare(b.key) || a.name.localeCompare(b.name));
+}
+
+/**
+ * Read-only resolution of one key. Does not return secret values.
+ * @param {VaultwardenCliDeps} deps
+ * @param {string} session
+ * @param {string} key
+ * @returns {{ key: string; status: "field" | "name" | "missing" | "ambiguous"; name: string | null; envName: string | null; items: string[] }}
+ */
+export function bwCheckSecretKey(deps, session, key) {
+  const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
+  const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
+  try {
+    const found = findBwItemByKey(deps, items, key);
+    if (!found.item || !found.via) {
+      return { key, status: "missing", name: null, envName: null, items: [] };
+    }
+    return {
+      key,
+      status: found.via,
+      name: typeof found.item.name === "string" ? found.item.name : null,
+      envName: textEnvNameOf(found.item),
+      items: [describeBwItem(found.item)],
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!msg.includes("ambiguous")) throw e;
+    const live = items.filter((it) => !itemIsTrashed(it));
+    const fieldMatches = live.filter((it) => textEnvNameValues(it).includes(key));
+    const pool =
+      fieldMatches.length > 1
+        ? fieldMatches
+        : live.filter((it) => {
+            if (it.name !== key) return false;
+            const envNames = textEnvNameValues(it);
+            return envNames.length === 0 || envNames.includes(key);
+          });
+    return {
+      key,
+      status: "ambiguous",
+      name: null,
+      envName: null,
+      items: pool.map(describeBwItem),
+    };
+  }
 }
 
 /**
@@ -1125,8 +1323,7 @@ export function bwDeleteItem(deps, session, itemName) {
   if (!r.ok) {
     throw new Error(`bw delete item failed for ${itemName}: ${r.stderr || r.stdout || "unknown error"}`);
   }
-  processBwOrgFullItems = null;
-  processBwOrgItems = null;
+  clearBwItemCache();
   return true;
 }
 
@@ -1143,13 +1340,22 @@ export function bwReadOrgSecrets(deps, session) {
   const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
   /** @type {Record<string, string>} */
   const out = {};
+  /** @type {Map<string, string>} */
+  const seen = new Map();
   for (const item of items) {
-    if (typeof item.name !== "string" || !item.name) continue;
+    const key = resolvedSecretKey(item);
+    if (!key) continue;
+    if (seen.has(key)) {
+      throw new Error(
+        `Vaultwarden lookup for ${key} is ambiguous: ${seen.get(key)}, ${describeBwItem(item)}`,
+      );
+    }
+    seen.set(key, describeBwItem(item));
     let val = extractSecretFromBwItem(item);
     if (val === null && typeof item.id === "string") {
-      val = bwGetPassword(deps, session, item.name);
+      val = bwGetPassword(deps, session, key);
     }
-    if (typeof val === "string" && val.length > 0) out[item.name] = val;
+    if (typeof val === "string" && val.length > 0) out[key] = val;
   }
   return out;
 }

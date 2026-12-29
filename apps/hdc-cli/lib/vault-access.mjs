@@ -6,7 +6,8 @@ import {
   bwGetLoginCredentials,
   bwGetPassword,
   bwItemExistsInOrg,
-  bwListItemNames,
+  bwCheckSecretKey,
+  bwListOrgItemEntries,
   bwReadOrgSecrets,
   bwSetPassword,
   ensureBwUnlocked,
@@ -593,33 +594,85 @@ export function createVaultAccess(deps) {
   }
 
   /**
-   * @returns {Promise<{ local: string[]; vaultwarden: string[]; mode: "local" | "vaultwarden" }>}
+   * @returns {Promise<{
+   *   local: string[];
+   *   vaultwarden: string[];
+   *   entries: Array<{ id: string; name: string; envName: string | null; key: string; duplicate: boolean }>;
+   *   mode: "local" | "vaultwarden";
+   * }>}
    */
   async function listSecretKeys() {
     const localData = await readLocalSecrets({ createIfMissing: false });
     const local = localData ? Object.keys(localData).sort() : [];
     const mode = backendMode();
     if (mode === "local") {
-      return { local, vaultwarden: [], mode };
+      return { local, vaultwarden: [], entries: [], mode };
     }
-    try {
-      const session = await ensureBwUnlocked(
-        vwCli,
-        async (k) => {
-          const data = await readLocalSecrets({ createIfMissing: false });
-          if (data === null) return null;
-          const v = data[k];
-          return typeof v === "string" && v.length > 0 ? v : null;
-        },
-        async (k, value) => {
-          await setLocalSecret(k, value);
-        },
-      );
-      const vaultwarden = bwListItemNames(vwCli, session);
-      return { local, vaultwarden, mode };
-    } catch {
-      return { local, vaultwarden: [], mode: "local" };
+    const session = await ensureBwUnlocked(
+      vwCli,
+      async (k) => {
+        const data = await readLocalSecrets({ createIfMissing: false });
+        if (data === null) return null;
+        const v = data[k];
+        return typeof v === "string" && v.length > 0 ? v : null;
+      },
+      async (k, value) => {
+        await setLocalSecret(k, value);
+      },
+    );
+    const entries = bwListOrgItemEntries(vwCli, session);
+    const vaultwarden = [...new Set(entries.map((e) => e.key).filter((k) => k.length > 0))].sort();
+    return { local, vaultwarden, entries, mode };
+  }
+
+  /**
+   * Read-only lookup report. Never returns secret values.
+   * @param {string[]} [keys] When omitted, checks local non-bootstrap keys plus Vaultwarden keys.
+   * @returns {Promise<{
+   *   mode: "local" | "vaultwarden";
+   *   results: Array<{ key: string; status: string; name: string | null; envName: string | null; items: string[] }>;
+   * }>}
+   */
+  async function checkSecretKeys(keys) {
+    const listed = await listSecretKeys();
+    const requested =
+      Array.isArray(keys) && keys.length > 0
+        ? [...new Set(keys)]
+        : [
+            ...new Set([
+              ...listed.vaultwarden,
+              ...listed.local.filter((k) => !isLocalOnlyVaultKey(k)),
+            ]),
+          ].sort();
+    if (listed.mode === "local") {
+      const localSet = new Set(listed.local);
+      return {
+        mode: "local",
+        results: requested.map((key) => ({
+          key,
+          status: localSet.has(key) ? "local" : "missing",
+          name: null,
+          envName: null,
+          items: [],
+        })),
+      };
     }
+    const session = await ensureBwUnlocked(
+      vwCli,
+      async (k) => {
+        const data = await readLocalSecrets({ createIfMissing: false });
+        if (data === null) return null;
+        const v = data[k];
+        return typeof v === "string" && v.length > 0 ? v : null;
+      },
+      async (k, value) => {
+        await setLocalSecret(k, value);
+      },
+    );
+    return {
+      mode: "vaultwarden",
+      results: requested.map((key) => bwCheckSecretKey(vwCli, session, key)),
+    };
   }
 
   return {
@@ -633,6 +686,7 @@ export function createVaultAccess(deps) {
     deleteSecret,
     unlockVaultwarden,
     listSecretKeys,
+    checkSecretKeys,
     canDecrypt,
     vaultPath,
   };

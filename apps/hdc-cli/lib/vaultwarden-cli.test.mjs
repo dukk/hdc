@@ -489,7 +489,7 @@ describe("vaultwarden-cli", () => {
       responses: {
         [`list items --collectionid ${COLL_ID}`]: { status: 0, stdout: "[]" },
         "list items --search HDC_Y": { status: 0, stdout: "[]" },
-        [`create item ${ENCODED_PAYLOAD}`]: {
+        "create item": {
           status: 0,
           stdout: JSON.stringify({ id: "item-new", name: "HDC_Y", organizationId: ORG_ID }),
         },
@@ -500,7 +500,8 @@ describe("vaultwarden-cli", () => {
       (c) => Array.isArray(c[1]) && c[1][0] === "create" && c[1][1] === "item",
     );
     expect(createCall).toBeDefined();
-    expect(createCall[1]).toContain(ENCODED_PAYLOAD);
+    expect(createCall[1]).toEqual(["create", "item"]);
+    expect(createCall[2]?.input).toBe(ENCODED_PAYLOAD);
   });
 
   it("bwSetPassword updates existing org login item via encoded JSON edit", () => {
@@ -519,7 +520,7 @@ describe("vaultwarden-cli", () => {
             login: { username: "HDC_Z", password: "old-secret", uris: [] },
           }),
         },
-        [`edit item item-z ${ENCODED_PAYLOAD}`]: { status: 0 },
+        "edit item item-z": { status: 0 },
       },
     });
     bwSetPassword(deps, "sess", "HDC_Z", "new-secret");
@@ -527,7 +528,8 @@ describe("vaultwarden-cli", () => {
       (c) => Array.isArray(c[1]) && c[1][0] === "edit" && c[1][1] === "item" && c[1][2] === "item-z",
     );
     expect(editCall).toBeDefined();
-    expect(editCall[1]).toContain(ENCODED_PAYLOAD);
+    expect(editCall[1]).toEqual(["edit", "item", "item-z"]);
+    expect(editCall[2]?.input).toBe(ENCODED_PAYLOAD);
   });
 
   it("bwListItemNames lists organization items only", () => {
@@ -557,7 +559,7 @@ describe("vaultwarden-cli", () => {
       responses: {
         [`list items --collectionid ${COLL_ID}`]: { status: 0, stdout: "[]" },
         "list items --search HDC_URI": { status: 0, stdout: "[]" },
-        [`create item ${ENCODED_PAYLOAD}`]: {
+        "create item": {
           status: 0,
           stdout: JSON.stringify({ id: "item-uri", name: "HDC_URI", organizationId: ORG_ID }),
         },
@@ -589,7 +591,7 @@ describe("vaultwarden-cli", () => {
             },
           }),
         },
-        [`edit item item-u ${ENCODED_PAYLOAD}`]: { status: 0 },
+        "edit item item-u": { status: 0 },
       },
     });
     bwUpdateLoginUris(deps, "sess", "HDC_U", ["https://new.example"]);

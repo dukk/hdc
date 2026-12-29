@@ -58,7 +58,8 @@ describe("vaultwarden-sync", () => {
           stdout: JSON.stringify([{ id: "item-1", name: "HDC_EXISTING", organizationId: ORG_ID }]),
         },
         "get password item-1": { status: 0, stdout: "old-val" },
-        [`create item ${ENCODED_PAYLOAD}`]: {
+        "list items --search HDC_NEW": { status: 0, stdout: "[]" },
+        "create item": {
           status: 0,
           stdout: JSON.stringify({ id: "item-new", name: "HDC_NEW", organizationId: ORG_ID }),
         },
@@ -195,7 +196,7 @@ describe("vaultwarden-sync", () => {
             }),
           },
           encode: { status: 0, stdout: ENCODED_PAYLOAD },
-          [`edit item item-empty ${ENCODED_PAYLOAD}`]: { status: 0 },
+          "edit item item-empty": { status: 0 },
         };
         const hit = responses[key];
         if (hit) {

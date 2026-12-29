@@ -86,8 +86,13 @@ After [Vaultwarden is deployed](../../clumps/services/vaultwarden/README.md):
 ## How secrets map to Vaultwarden
 
 - Each hdc secret is a **Login** item in the **HDC organization** (collection from `HDC_VAULTWARDEN_COLLECTION_ID`).
-- The **item name** must equal the env key exactly, e.g. `HDC_PROXMOX_API_TOKEN`.
-- The **password** field holds the secret value (username is set to the same key name for consistency).
+- hdc finds an item by a **text** custom field named exactly `ENV_NAME` whose value is the env key (for example `HDC_PROXMOX_API_TOKEN`). A hidden field with that name is ignored. Field name and value are case-sensitive.
+- If no text `ENV_NAME` matches, hdc falls back to an exact **item name**. An item whose name equals the key but whose `ENV_NAME` is a different key does not match.
+- When one item has the field and another item still uses the key as its name, the field wins and hdc warns with both item names (never values).
+- Two items with the same `ENV_NAME`, or two items with the same name when no field matches, stop with an error that names the items.
+- New items created by `secrets set` or `secrets push` get the item name and a text `ENV_NAME` field. Existing items are not given the field automatically. After you rename an item, keep `ENV_NAME` set to the env key.
+- The **password** field holds the secret value (username is set to the same key name for consistency on create). Updating a found item changes only the secret value and keeps the name, URLs, notes, username, TOTP, other custom fields, folder, collections, favourite flag, and password history.
+- Search stays inside the configured organization collection. Trash is ignored. A locked vault or a failed `bw` read is an error, not a missing item.
 - **Website URLs** (`login.uris[]`) point at HDC service UIs when applicable (public hostnames, nginx-waf aliases, and LAN `http://10.x:port` routes). Infra-only API keys (Cloudflare, AWS, SSH passwords, webhooks, …) intentionally have no website. Sync from clump configs:
 
 ```powershell
@@ -95,7 +100,7 @@ hdc secrets sync-uris -- --dry-run
 hdc secrets sync-uris --
 ```
 
-`secrets set` and `secrets push` also attach URIs when hdc can derive a URL for the key. Re-run `secrets sync-uris` after nginx-waf or service URL changes.
+`secrets set` and `secrets push` attach URIs when creating an item and hdc can derive a URL for the key. Updating an existing item changes only the secret value. Re-run `secrets sync-uris` after nginx-waf or service URL changes.
 
 Migrate existing local vault secrets in one step:
 
@@ -112,11 +117,22 @@ Store a secret:
 hdc secrets set HDC_PROXMOX_API_TOKEN
 ```
 
-List keys:
+List keys (Vaultwarden rows show the resolved key, item name, and `ENV_NAME`; duplicates are flagged; values are never printed):
 
 ```powershell
 hdc secrets list
+hdc secrets list --json
 ```
+
+Before and after renaming items, run the read-only check. It reports whether each key resolves by field, by name, not at all, or ambiguously:
+
+```powershell
+hdc secrets list --check
+hdc secrets list --check HDC_PROXMOX_API_TOKEN
+hdc secrets list --check --json
+```
+
+`--check` exits 1 if any key is missing or ambiguous.
 
 Export values to files (requires unlock; plaintext on disk — use a directory outside the repo):
 
@@ -147,7 +163,7 @@ hdc minimizes Bitwarden CLI overhead:
 
 - **Bulk reads** — `readSecrets` / `secrets dump` load the HDC collection with one `bw list items` call and parse decrypted passwords from the response (no per-item `get password` when the list payload includes them).
 - **Session reuse** — After unlock, the `BW_SESSION` is cached for the hdc process and passed to spawned clump scripts (`hdc run`, `maintain daily`) so child processes skip login/unlock when the session is still valid.
-- **In-process cache** — Repeated `getSecret` calls for the same key in one command reuse the cached value.
+- **In-process cache** — One `bw list items --collectionid` listing is reused for the hdc process and refreshed after create, edit, move, or delete. Repeated `getSecret` calls for the same key in one command reuse the cached value.
 
 Operator tips for faster runs:
 
@@ -165,4 +181,6 @@ The [`hdc-agents`](../../clumps/services/hdc-agents/) service guest installs `bw
 - **`bw not found`** — Install CLI or set `HDC_BW_EXECUTABLE`. On Windows, npm installs `@bitwarden/cli` as a PowerShell/cmd shim; hdc invokes `node …/bw.js` directly so `shell: false` spawn works.
 - **Unlock fails** — Verify URL, email, and master password; run `bw config server …` and `bw login` manually once.
 - **`bw login` returns `{"statusCode":404}`** — Bitwarden CLI 2026.x calls `POST /identity/accounts/prelogin/password`, which requires **Vaultwarden ≥ 1.36.0**. Upgrade with `hdc run service vaultwarden maintain --` (bump `vaultwarden.image_tag` in config first if pinned below 1.36.0).
-- **Item not found** — Create with `secrets set <ENV_NAME>`; name must match exactly.
+- **Item not found** — Create with `secrets set <ENV_NAME>`. Lookup uses text `ENV_NAME`, then the exact item name. Run `hdc secrets list --check` to see field, name, missing, or ambiguous.
+- **Ambiguous lookup** — Two items share the same `ENV_NAME`, or two items share the same name and no field matches. The error names the items and does not print values.
+- **Locked vault** — Unlock with `hdc secrets unlock`. A locked vault is not treated as a missing item.

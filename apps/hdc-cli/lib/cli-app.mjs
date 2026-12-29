@@ -133,7 +133,7 @@ Usage:
   ${c} secrets change-passphrase
   ${c} secrets set <ENV_NAME> [--stdin | --value <s>]
   ${c} secrets delete <ENV_NAME>
-  ${c} secrets list
+  ${c} secrets list [--json] [--check [ENV_NAME ...]]
   ${c} secrets get <ENV_NAME> --out <path>
   ${c} secrets dump --out-dir <dir> [--format files|env|json]
   ${c} secrets unlock   # pre-unlock Vaultwarden when HDC_SECRET_BACKEND uses it
@@ -547,8 +547,20 @@ Lists keys from the active secret backend (Vaultwarden when HDC_VAULTWARDEN_URL 
 HDC_VAULTWARDEN_EMAIL or API key pair are set with HDC_SECRET_BACKEND auto or vaultwarden; otherwise local
 ~/.hdc/vault.enc). Local-only bootstrap keys are labeled when listed from Vaultwarden mode.
 
-Example:
+Vaultwarden rows show the resolved key, the item name, and ENV_NAME when that text field is set.
+Duplicate resolved keys are flagged. Secret values are never printed.
+
+  --json    Print the same listing as JSON.
+  --check   Read-only resolution report: field, name, missing, or ambiguous.
+            Optional ENV_NAME arguments limit the check. Default keys are the
+            Vaultwarden keys plus local non-bootstrap keys. Exit 1 if any key is
+            missing or ambiguous.
+
+Examples:
   ${c} secrets list
+  ${c} secrets list --json
+  ${c} secrets list --check
+  ${c} secrets list --check HDC_PROXMOX_API_TOKEN
 `);
       return;
     }
@@ -598,7 +610,7 @@ Usage:
   ${c} secrets sync-uris [--dry-run] [--key <ENV_NAME>] [--force]
 
   --dry-run   List URI updates without writing to Vaultwarden.
-  --key       Sync one env key only (item name must match exactly).
+  --key       Sync one env key only (ENV_NAME field, then exact item name).
   --force     Overwrite URIs even when the item already has website URLs.
 
 Examples:
@@ -976,11 +988,59 @@ async function cmdSecrets(deps, argv) {
     return;
   }
   if (sub === "list") {
+    const rest = argv.slice(1);
+    const json = rest.includes("--json");
+    const check = rest.includes("--check");
+    const unknown = rest.filter((a) => a.startsWith("--") && a !== "--json" && a !== "--check");
+    if (unknown.length > 0) {
+      die(deps, `secrets list: unknown flag(s): ${unknown.join(", ")}`);
+    }
+    const keys = rest.filter((a) => !a.startsWith("--"));
+    if (keys.length > 0 && !check) {
+      die(deps, "secrets list: key arguments require --check");
+    }
+
+    if (check) {
+      const report = await access.checkSecretKeys(keys);
+      if (json) {
+        deps.log(JSON.stringify(report, null, 2));
+      } else {
+        for (const row of report.results) {
+          const detail = row.items.length > 0 ? `  ${row.items.join(", ")}` : "";
+          deps.log(`${row.key}\t${row.status}${detail}`);
+        }
+        if (report.results.length === 0) deps.log("(empty)");
+      }
+      const bad = report.results.filter((r) => r.status === "missing" || r.status === "ambiguous");
+      if (bad.length > 0) {
+        die(deps, `secrets list --check: ${bad.length} key(s) missing or ambiguous`);
+      }
+      return;
+    }
+
     const listed = await access.listSecretKeys();
-    const { local, vaultwarden, mode } = listed;
+    const { local, vaultwarden, entries, mode } = listed;
+    if (json) {
+      deps.log(
+        JSON.stringify(
+          {
+            mode,
+            vaultwarden: entries,
+            local: local.filter((k) => mode !== "vaultwarden" || !vaultwarden.includes(k)),
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
     if (mode === "vaultwarden") {
-      if (vaultwarden.length === 0 && local.length === 0) deps.log("(empty)");
-      for (const k of vaultwarden) deps.log(k);
+      if (entries.length === 0 && local.length === 0) deps.log("(empty)");
+      for (const row of entries) {
+        const env = row.envName ? `ENV_NAME=${row.envName}` : "ENV_NAME=-";
+        const dup = row.duplicate ? "  DUPLICATE" : "";
+        deps.log(`${row.key}\t${row.name}\t${env}${dup}`);
+      }
       for (const k of local) {
         if (!vaultwarden.includes(k)) deps.log(`${k} (local bootstrap)`);
       }
