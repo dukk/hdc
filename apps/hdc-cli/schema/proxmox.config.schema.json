@@ -127,8 +127,100 @@
         "apt_sources": { "$ref": "#/$defs/provision_apt_sources" },
         "lxc": { "$ref": "#/$defs/provision_lxc" },
         "qemu": { "$ref": "#/$defs/provision_qemu" },
-        "local_lvm": { "$ref": "#/$defs/provision_local_lvm" }
+        "local_lvm": { "$ref": "#/$defs/provision_local_lvm" },
+        "access": { "$ref": "#/$defs/provision_access" }
       }
+    },
+    "provision_access": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declarative Proxmox roles, users, and ACLs. No field holds a secret.",
+      "properties": {
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/provision_access_role" }
+        },
+        "users": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/provision_access_user" }
+        },
+        "acls": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/provision_access_acl" }
+        }
+      }
+    },
+    "provision_access_role": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "privileges"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+        },
+        "privileges": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "provision_access_user": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["userid"],
+      "properties": {
+        "userid": {
+          "type": "string",
+          "pattern": "^[^@\\s]+@[^@\\s]+$"
+        },
+        "manage_user": {
+          "type": "boolean",
+          "const": false,
+          "default": false,
+          "description": "User creation is not managed yet. Must be false when set."
+        },
+        "comment": { "type": "string" }
+      }
+    },
+    "provision_access_acl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "role"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "userid": {
+          "type": "string",
+          "pattern": "^[^@\\s]+@[^@\\s]+$"
+        },
+        "groupid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "propagate": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["userid"],
+          "not": { "required": ["groupid"] }
+        },
+        {
+          "required": ["groupid"],
+          "not": { "required": ["userid"] }
+        }
+      ]
     },
     "provision_local_lvm": {
       "type": "object",
