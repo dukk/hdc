@@ -7,6 +7,7 @@ import {
   bwGetPassword,
   bwItemExistsInOrg,
   bwCheckSecretKey,
+  bwInspectSecretKey,
   bwListOrgItemEntries,
   bwReadOrgSecretsDetailed,
   bwSetPassword,
@@ -787,6 +788,112 @@ export function createVaultAccess(deps) {
     };
   }
 
+  /**
+   * Read-only resolution for baseline and references checks.
+   * Uses the same Vaultwarden finder as getSecret (ENV_NAME, then item name).
+   * Does not consult process env and does not fall back to the local vault.
+   * Never returns secret values. `itemId` is for hashing only and must not be printed or written.
+   *
+   * @param {string[]} [keys] When omitted, inspects currently listed Vaultwarden keys plus local bootstrap keys.
+   * @returns {Promise<{
+   *   mode: "local" | "vaultwarden";
+   *   store: "local" | "vaultwarden";
+   *   vaultHost: string;
+   *   results: Array<{
+   *     key: string;
+   *     status: string;
+   *     store: "local" | "vaultwarden";
+   *     name: string | null;
+   *     envName: string | null;
+   *     items: string[];
+   *     itemId: string | null;
+   *     empty: boolean;
+   *   }>;
+   * }>}
+   */
+  async function inspectSecretKeys(keys) {
+    const mode = backendMode();
+    const vaultHost = vaultHostFromEnv(deps.env, mode);
+    const localData = await readLocalSecrets({ createIfMissing: false });
+
+    /**
+     * @param {string} key
+     */
+    function inspectLocal(key) {
+      const present = Boolean(localData && Object.prototype.hasOwnProperty.call(localData, key));
+      const value = present && localData ? localData[key] : "";
+      const empty = present && !(typeof value === "string" && value.length > 0);
+      return {
+        key,
+        status: present ? "local" : "missing",
+        store: /** @type {"local"} */ ("local"),
+        name: null,
+        envName: null,
+        items: [],
+        itemId: present ? `local:${key}` : null,
+        empty,
+      };
+    }
+
+    if (mode === "local") {
+      const requested =
+        Array.isArray(keys) && keys.length > 0
+          ? [...new Set(keys)].sort()
+          : localData
+            ? Object.keys(localData).sort()
+            : [];
+      return {
+        mode,
+        store: "local",
+        vaultHost,
+        results: requested.map((key) => inspectLocal(key)),
+      };
+    }
+
+    const session = await ensureBwUnlocked(
+      vwCli,
+      async (k) => {
+        const data = await readLocalSecrets({ createIfMissing: false });
+        if (data === null) return null;
+        const v = data[k];
+        return typeof v === "string" && v.length > 0 ? v : null;
+      },
+      async (k, value) => {
+        await setLocalSecret(k, value);
+      },
+    );
+
+    /** @type {string[]} */
+    let requested;
+    if (Array.isArray(keys) && keys.length > 0) {
+      requested = [...new Set(keys)].sort();
+    } else {
+      const entries = bwListOrgItemEntries(vwCli, session);
+      const listed = entries.map((e) => e.key).filter((k) => k.length > 0);
+      const bootstrap = localData
+        ? Object.keys(localData).filter((k) => isLocalOnlyVaultKey(k))
+        : [];
+      requested = [...new Set([...listed, ...bootstrap])].sort();
+    }
+
+    const results = requested.map((key) => {
+      if (isLocalOnlyVaultKey(key)) return inspectLocal(key);
+      const row = bwInspectSecretKey(vwCli, session, key);
+      return {
+        key: row.key,
+        status: row.status,
+        store: /** @type {"vaultwarden"} */ ("vaultwarden"),
+        name: row.name,
+        envName: row.envName,
+        items: row.items,
+        itemId: row.itemId,
+        empty: row.empty,
+      };
+    });
+
+    return { mode, store: "vaultwarden", vaultHost, results };
+  }
+
   return {
     unlock,
     readLocalSecrets,
@@ -800,9 +907,26 @@ export function createVaultAccess(deps) {
     unlockVaultwarden,
     listSecretKeys,
     checkSecretKeys,
+    inspectSecretKeys,
     canDecrypt,
     vaultPath,
   };
+}
+
+/**
+ * Host of the Vaultwarden URL, or `local` when the backend is the local vault.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {"local" | "vaultwarden"} mode
+ */
+export function vaultHostFromEnv(env, mode) {
+  if (mode === "local") return "local";
+  const raw = String(env.HDC_VAULTWARDEN_URL ?? "").trim();
+  if (!raw) return "unknown";
+  try {
+    return new URL(raw).host || "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 /**

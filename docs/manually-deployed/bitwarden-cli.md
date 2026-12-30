@@ -137,7 +137,44 @@ hdc secrets list --check HDC_PROXMOX_API_TOKEN
 hdc secrets list --check --json
 ```
 
-`--check` exits 1 if any key is missing or ambiguous.
+`--check` with no key arguments builds its list from the vault itself: each live organization item is listed under its text `ENV_NAME` when that field resolves to the item, otherwise under the item name, plus local non-bootstrap keys. That list cannot notice a key that code or config needs and the vault no longer has. A renamed item whose new name is not an env key still counts as found. `--check` exits 1 if any listed key is missing or ambiguous.
+
+Use a baseline when renaming. The file stores resolvable key names, a format version, a timestamp, the vault URL host, and a salted hash of each resolved item id. It never stores values, raw item ids, or usernames. Quote paths that contain spaces.
+
+Rename sequence:
+
+On Unix, invoke the repo CLI as `./hdc`. On Windows, use `hdc.cmd`. Quote a baseline path that contains spaces.
+
+Unix:
+
+```bash
+./hdc secrets list --write-baseline "$HOME/.hdc/secrets baseline.json"
+# Add a text custom field ENV_NAME on the item. The value is the env key, for example HDC_PROXMOX_API_TOKEN.
+./hdc secrets list --check --baseline "$HOME/.hdc/secrets baseline.json"
+# Rename the item.
+./hdc secrets list --check --baseline "$HOME/.hdc/secrets baseline.json"
+```
+
+PowerShell:
+
+```powershell
+hdc.cmd secrets list --write-baseline "$env:USERPROFILE\.hdc\secrets baseline.json"
+# Add a text custom field ENV_NAME on the item. The value is the env key, for example HDC_PROXMOX_API_TOKEN.
+hdc.cmd secrets list --check --baseline "$env:USERPROFILE\.hdc\secrets baseline.json"
+# Rename the item.
+hdc.cmd secrets list --check --baseline "$env:USERPROFILE\.hdc\secrets baseline.json"
+```
+
+`--write-baseline` refuses to overwrite an existing file unless you pass `--force`. `--check --baseline` resolves every baseline name through the same lookup `getSecret` uses: text `ENV_NAME` first, then the item name. It exits 1 if a name is missing, ambiguous, resolves to an empty value, or resolves to a different item than the baseline hash. Names that appeared after the baseline are listed as information only.
+
+`--check --references` collects key names from hdc-clumps string literals, `vault_key` and `*_vault_key` fields in resolved configs (following `$hdc.include`), and existing `*VaultKey` helpers when the config supplies the parts. It prints three groups, each with file and field: found; missing but required; missing and optional or could not be decided. A plaintext secret in a config is reported by field name only. Only a missing, ambiguous, or empty required key for an enabled deployment exits 1. A config that fails to load is an error. The report also states names it cannot see, including runtime concatenation and the fact that there is no `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>` helper.
+
+```powershell
+hdc.cmd secrets list --check --references
+hdc.cmd secrets list --check --baseline "$env:USERPROFILE\.hdc\secrets baseline.json" --references
+```
+
+These checks are read-only and unlock Vaultwarden once. They do not fall back to the local vault when Vaultwarden cannot be read. Local bootstrap keys are labeled `store=local`.
 
 Export values to files (requires unlock; plaintext on disk — use a directory outside the repo):
 

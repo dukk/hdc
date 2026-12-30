@@ -1204,6 +1204,15 @@ function extractSecretFromBwItem(item) {
 }
 
 /**
+ * Whether a login item has a non-empty password or notes. Does not return the value.
+ * @param {Record<string, unknown>} item
+ * @returns {boolean}
+ */
+export function bwItemHasSecretValue(item) {
+  return extractSecretFromBwItem(item) !== null;
+}
+
+/**
  * Extract username + password from a Bitwarden login item (or null if incomplete).
  * @param {Record<string, unknown>} item
  * @returns {{ username: string; password: string } | null}
@@ -1460,6 +1469,62 @@ export function bwCheckSecretKey(deps, session, key) {
     name: typeof resolved.item.name === "string" ? resolved.item.name : null,
     envName: textEnvNameOf(resolved.item),
     items: [describeBwItem(resolved.item)],
+  };
+}
+
+/**
+ * Same finder as getSecret / bwGetPassword (ENV_NAME field, then item name).
+ * Returns the item id for hashing and whether the value is empty. Never returns the value.
+ * @param {VaultwardenCliDeps} deps
+ * @param {string} session
+ * @param {string} key
+ * @returns {{
+ *   key: string;
+ *   status: "field" | "name" | "missing" | "ambiguous";
+ *   name: string | null;
+ *   envName: string | null;
+ *   items: string[];
+ *   itemId: string | null;
+ *   empty: boolean;
+ * }}
+ */
+export function bwInspectSecretKey(deps, session, key) {
+  const { organizationId, collectionId } = resolveBwOrgContext(deps, session);
+  const items = bwFetchOrgFullItems(deps, session, organizationId, collectionId);
+  const resolved = resolveBwKeyLookup(items, key);
+  const namesOnly = (matches) =>
+    matches.map((it) => JSON.stringify(typeof it.name === "string" ? it.name : ""));
+  if (resolved.status === "ambiguous") {
+    return {
+      key,
+      status: "ambiguous",
+      name: null,
+      envName: null,
+      items: namesOnly(resolved.matches),
+      itemId: null,
+      empty: false,
+    };
+  }
+  if (!resolved.item || (resolved.status !== "field" && resolved.status !== "name")) {
+    return {
+      key,
+      status: "missing",
+      name: null,
+      envName: null,
+      items: [],
+      itemId: null,
+      empty: false,
+    };
+  }
+  const item = resolved.item;
+  return {
+    key,
+    status: resolved.status,
+    name: typeof item.name === "string" ? item.name : null,
+    envName: textEnvNameOf(item),
+    items: namesOnly([item]),
+    itemId: typeof item.id === "string" && item.id ? item.id : null,
+    empty: !bwItemHasSecretValue(item),
   };
 }
 

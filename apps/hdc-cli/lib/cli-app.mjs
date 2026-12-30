@@ -39,6 +39,16 @@ import {
 import { runUsersBootstrapHdc } from "./users-bootstrap-hdc.mjs";
 import { hdcPrivateRoot, resolveRepoFile } from "./private-repo.mjs";
 import {
+  buildSecretsBaseline,
+  compareSecretsBaseline,
+  readSecretsBaseline,
+  writeSecretsBaseline,
+} from "./secrets-baseline.mjs";
+import {
+  classifySecretReferences,
+  collectSecretReferences,
+} from "./secrets-references.mjs";
+import {
   filterSecretsForExport,
   parseSecretsExportArgv,
   writeSecretExport,
@@ -557,12 +567,35 @@ Secret values are never printed.
             Optional ENV_NAME arguments limit the check. Default keys are the
             Vaultwarden keys plus local non-bootstrap keys. Exit 1 if any key is
             missing or ambiguous.
+  --write-baseline <file>
+            Write resolvable key names, a format version, a timestamp, the vault
+            URL host, and a salted hash of each resolved item id. Never writes
+            values, raw item ids, or usernames. Refuses to overwrite unless --force.
+  --baseline <file>
+            With --check, resolve every baseline name through the same lookup
+            getSecret uses (ENV_NAME, then item name). Exit 1 if a name is missing,
+            ambiguous, empty, or resolves to a different item. New names are listed
+            and do not fail the check.
+  --references
+            With --check, collect key names from hdc-clumps string literals,
+            *_vault_key fields in resolved configs (including $hdc.include), and
+            existing *VaultKey helpers. Reports found; missing but required; and
+            missing and optional or undecided, with file and field. Exit 1 only
+            when a required key for an enabled deployment is missing, ambiguous,
+            or empty. A config that fails to load is an error.
+
+Vaultwarden baseline and references checks do not fall back to the local vault.
+If Vaultwarden cannot be read, the command fails. Local bootstrap keys are labeled
+store=local.
 
 Examples:
   ${c} secrets list
   ${c} secrets list --json
   ${c} secrets list --check
   ${c} secrets list --check HDC_PROXMOX_API_TOKEN
+  ${c} secrets list --write-baseline secrets-baseline.json
+  ${c} secrets list --check --baseline secrets-baseline.json
+  ${c} secrets list --check --references
 `);
       return;
     }
@@ -940,6 +973,233 @@ async function cmdSecretsExport(deps, sub, rest) {
 }
 
 /**
+ * @param {string[]} rest
+ */
+function parseSecretsListArgv(rest) {
+  const parsed = {
+    json: false,
+    check: false,
+    references: false,
+    force: false,
+    writeBaseline: /** @type {string | null} */ (null),
+    baseline: /** @type {string | null} */ (null),
+    keys: /** @type {string[]} */ ([]),
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--json") parsed.json = true;
+    else if (arg === "--check") parsed.check = true;
+    else if (arg === "--references") parsed.references = true;
+    else if (arg === "--force") parsed.force = true;
+    else if (arg === "--write-baseline" || arg === "--baseline") {
+      const file = rest[i + 1];
+      if (!file || file.startsWith("--")) {
+        throw new Error(`${arg} requires a file path`);
+      }
+      if (arg === "--write-baseline") parsed.writeBaseline = file;
+      else parsed.baseline = file;
+      i += 1;
+    } else if (arg.startsWith("--")) {
+      throw new Error(`unknown flag(s): ${arg}`);
+    } else {
+      parsed.keys.push(arg);
+    }
+  }
+  return parsed;
+}
+
+/**
+ * @param {CliDeps} deps
+ * @param {ReturnType<typeof createVaultAccess>} access
+ * @param {{ json: boolean; baseline: string | null; references: boolean }} opts
+ */
+async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
+  /** @type {import("./secrets-references.mjs").SecretReference[]} */
+  let references = [];
+  /** @type {Array<{ file: string; field: string }>} */
+  let plaintext = [];
+  /** @type {string[]} */
+  let referenceErrors = [];
+  /** @type {string[]} */
+  let limits = [];
+  if (opts.references) {
+    try {
+      const collected = await collectSecretReferences({
+        publicRoot: deps.repoRoot(),
+        env: deps.env,
+      });
+      references = collected.references;
+      plaintext = collected.plaintext;
+      referenceErrors = collected.errors;
+      limits = collected.limits;
+    } catch (e) {
+      die(deps, `secrets list --check --references: ${/** @type {Error} */ (e).message}`);
+    }
+  }
+
+  const baseline = opts.baseline ? readSecretsBaselineSafe(deps, opts.baseline) : null;
+  const wanted = [
+    ...new Set([
+      ...(baseline ? baseline.keys.map((k) => k.name) : []),
+      ...references.map((r) => r.key),
+    ]),
+  ];
+
+  let inspected;
+  try {
+    inspected = await access.inspectSecretKeys(wanted.length > 0 ? wanted : baseline ? [] : undefined);
+  } catch (e) {
+    die(deps, `secrets list --check: ${/** @type {Error} */ (e).message}`);
+  }
+
+  let baselineReport = null;
+  if (baseline) {
+    let currentNames = [];
+    try {
+      const listed = await access.inspectSecretKeys();
+      currentNames = listed.results
+        .filter((r) => r.status === "field" || r.status === "name" || r.status === "local")
+        .map((r) => r.key);
+    } catch (e) {
+      die(deps, `secrets list --check --baseline: ${/** @type {Error} */ (e).message}`);
+    }
+    baselineReport = compareSecretsBaseline(baseline, inspected.results, currentNames);
+  }
+
+  const classified = opts.references
+    ? classifySecretReferences(references, inspected.results)
+    : null;
+
+  if (opts.json) {
+    deps.log(
+      JSON.stringify(
+        {
+          store: inspected.store,
+          vault_host: inspected.vaultHost,
+          baseline: baselineReport
+            ? {
+                vault_host: baseline?.vault_host,
+                results: baselineReport.results,
+                new_names: baselineReport.added,
+              }
+            : null,
+          references: classified
+            ? {
+                found: classified.found.map(publicReferenceGroup),
+                missing_required: classified.missingRequired.map(publicReferenceGroup),
+                missing_optional_or_undecided: classified.missingOther.map(publicReferenceGroup),
+                plaintext_secret_fields: plaintext,
+                errors: referenceErrors,
+                limits,
+              }
+            : null,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    deps.log(`store: ${inspected.store}`);
+    deps.log(`vault host: ${inspected.vaultHost}`);
+    if (baselineReport) {
+      deps.log("baseline:");
+      for (const row of baselineReport.results) {
+        const via = row.via ? ` ${row.via}` : "";
+        const detail = row.items.length > 0 ? `  ${row.items.join(", ")}` : "";
+        deps.log(`${row.key}\t${row.status}${via}\tstore=${row.store}${detail}`);
+      }
+      if (baselineReport.results.length === 0) deps.log("(no baseline keys)");
+      deps.log("new names since baseline (information only):");
+      if (baselineReport.added.length === 0) deps.log("(none)");
+      else for (const name of baselineReport.added) deps.log(name);
+    }
+    if (classified) {
+      printReferenceGroup(deps, "found", classified.found);
+      printReferenceGroup(deps, "missing but required", classified.missingRequired);
+      printReferenceGroup(
+        deps,
+        "missing and optional or could not be decided",
+        classified.missingOther,
+      );
+      deps.log("plaintext secret fields (value not shown):");
+      if (plaintext.length === 0) deps.log("(none)");
+      else for (const row of plaintext) deps.log(`${row.file}\t${row.field}`);
+      deps.log("limits:");
+      for (const line of limits) deps.log(`- ${line}`);
+      if (referenceErrors.length > 0) {
+        deps.log("config errors:");
+        for (const err of referenceErrors) deps.log(err);
+      }
+    }
+  }
+
+  if (referenceErrors.length > 0) {
+    die(deps, `secrets list --check --references: ${referenceErrors.length} config file(s) failed to load`);
+  }
+  if (baselineReport && baselineReport.failed.length > 0) {
+    die(
+      deps,
+      `secrets list --check --baseline: ${baselineReport.failed.length} key(s) missing, ambiguous, empty, or changed`,
+    );
+  }
+  if (classified && classified.missingRequired.length > 0) {
+    die(
+      deps,
+      `secrets list --check --references: ${classified.missingRequired.length} required key(s) missing, ambiguous, or empty`,
+    );
+  }
+}
+
+/**
+ * @param {CliDeps} deps
+ * @param {string} path
+ */
+function readSecretsBaselineSafe(deps, path) {
+  try {
+    return readSecretsBaseline(path);
+  } catch (e) {
+    die(deps, `secrets list --check --baseline: ${/** @type {Error} */ (e).message}`);
+  }
+}
+
+/**
+ * @param {{ key: string; refs: Array<{ file: string; field: string; need: string; source: string }>; store?: string; reason?: string }} group
+ */
+function publicReferenceGroup(group) {
+  return {
+    key: group.key,
+    store: group.store ?? null,
+    reason: group.reason ?? null,
+    refs: group.refs.map((ref) => ({
+      file: ref.file,
+      field: ref.field,
+      need: ref.need,
+      source: ref.source,
+    })),
+  };
+}
+
+/**
+ * @param {CliDeps} deps
+ * @param {string} title
+ * @param {Array<{ key: string; refs: Array<{ file: string; field: string }>; store?: string; reason?: string }>} rows
+ */
+function printReferenceGroup(deps, title, rows) {
+  deps.log(`${title}:`);
+  if (rows.length === 0) {
+    deps.log("(none)");
+    return;
+  }
+  for (const row of rows) {
+    const extra = row.reason ? `\t${row.reason}` : row.store ? `\tstore=${row.store}` : "";
+    deps.log(`${row.key}${extra}`);
+    for (const ref of row.refs) {
+      deps.log(`  ${ref.file}\t${ref.field}`);
+    }
+  }
+}
+
+/**
  * @param {CliDeps} deps
  * @param {string[]} argv
  */
@@ -999,15 +1259,58 @@ async function cmdSecrets(deps, argv) {
   }
   if (sub === "list") {
     const rest = argv.slice(1);
-    const json = rest.includes("--json");
-    const check = rest.includes("--check");
-    const unknown = rest.filter((a) => a.startsWith("--") && a !== "--json" && a !== "--check");
-    if (unknown.length > 0) {
-      die(deps, `secrets list: unknown flag(s): ${unknown.join(", ")}`);
+    let parsed;
+    try {
+      parsed = parseSecretsListArgv(rest);
+    } catch (e) {
+      die(deps, `secrets list: ${/** @type {Error} */ (e).message}`);
     }
-    const keys = rest.filter((a) => !a.startsWith("--"));
+    const { json, check, keys, writeBaseline, baseline, references, force } = parsed;
     if (keys.length > 0 && !check) {
       die(deps, "secrets list: key arguments require --check");
+    }
+    if (writeBaseline && (check || baseline || references)) {
+      die(deps, "secrets list: --write-baseline cannot be combined with --check, --baseline, or --references");
+    }
+    if ((baseline || references) && !check) {
+      die(deps, "secrets list: --baseline and --references require --check");
+    }
+    if (force && !writeBaseline) {
+      die(deps, "secrets list: --force requires --write-baseline");
+    }
+    if (baseline && keys.length > 0) {
+      die(deps, "secrets list: --baseline checks every baseline name; do not pass key arguments");
+    }
+
+    if (writeBaseline) {
+      let inspected;
+      try {
+        inspected = await access.inspectSecretKeys();
+      } catch (e) {
+        die(deps, `secrets list --write-baseline: ${/** @type {Error} */ (e).message}`);
+      }
+      try {
+        const snapshot = buildSecretsBaseline(inspected.results, {
+          vaultHost: inspected.vaultHost,
+          store: inspected.store,
+        });
+        writeSecretsBaseline(writeBaseline, snapshot, { force });
+        deps.log(
+          `wrote baseline ${writeBaseline} (${snapshot.keys.length} key(s), vault host ${snapshot.vault_host})`,
+        );
+      } catch (e) {
+        die(deps, `secrets list --write-baseline: ${/** @type {Error} */ (e).message}`);
+      }
+      return;
+    }
+
+    if (check && (baseline || references)) {
+      await runSecretsBaselineOrReferencesCheck(deps, access, {
+        json,
+        baseline,
+        references,
+      });
+      return;
     }
 
     if (check) {
