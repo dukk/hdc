@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +22,10 @@ import {
 } from "./vault-access.mjs";
 import { clearBwSessionProcessCache } from "./vaultwarden-cli.mjs";
 import { readSecretsBaseline } from "./secrets-baseline.mjs";
+import {
+  classifySecretReferences,
+  collectSecretReferences,
+} from "./secrets-references.mjs";
 
 const ORG_ID = "org-1111-aaaa-bbbb-cccc";
 const COLL_ID = "coll-2222-dddd-eeee-ffff";
@@ -43,6 +57,21 @@ function loginItem(extra) {
     fields: [],
     ...extra,
   };
+}
+
+/**
+ * Copy JSON sidecars an example config includes, keeping the example file names.
+ * @param {string} clumpDir
+ * @param {string} dest
+ */
+function copyExampleIncludes(clumpDir, dest) {
+  for (const name of readdirSync(clumpDir)) {
+    const from = join(clumpDir, name);
+    if (name === "config.example.json" || name === "manifest.json" || name === "config.json") continue;
+    if (name.endsWith(".json") || name === "zones" || name === "deployments" || name === "monitors" || name === "monitors-public" || name === "status_pages" || name === "domains" || name === "realms" || name === "entra" || name === "compute") {
+      cpSync(from, join(dest, name), { recursive: true });
+    }
+  }
 }
 
 describe("secrets baseline and references check", () => {
@@ -268,7 +297,7 @@ describe("secrets baseline and references check", () => {
     assertNoSecrets(readFileSync(baselinePath, "utf8"));
   });
 
-  it("fails when the resolved item has an empty value", async () => {
+  it("records an item that is already empty and does not fail the first check", async () => {
     writeBwVault([
       loginItem({
         id: "item-renamed",
@@ -280,10 +309,93 @@ describe("secrets baseline and references check", () => {
     const baselinePath = join(root, "baseline.json");
     const first = makeDeps();
     expect(await runCli(["secrets", "list", "--write-baseline", baselinePath], first.deps)).toBe(0);
+    expect(outputOf(first.capture)).toContain("already empty at baseline");
+    expect(outputOf(first.capture)).toContain("HDC_BASELINE_KEY");
+    const written = JSON.parse(readFileSync(baselinePath, "utf8"));
+    expect(written.keys.find((row) => row.name === "HDC_BASELINE_KEY").empty).toBe(true);
+    expect(JSON.stringify(written)).not.toContain(SECRET);
+    const second = makeDeps();
+    expect(await runCli(["secrets", "list", "--check", "--baseline", baselinePath], second.deps)).toBe(0);
+    expect(outputOf(second.capture)).toMatch(/HDC_BASELINE_KEY\tempty since baseline/);
+    assertNoSecrets(outputOf(second.capture));
+  });
+
+  it("fails when a value that was present becomes empty", async () => {
+    writeBwVault([loginItem({ id: "item-renamed", name: "HDC_BASELINE_KEY" })]);
+    const baselinePath = join(root, "baseline.json");
+    const first = makeDeps();
+    expect(await runCli(["secrets", "list", "--write-baseline", baselinePath], first.deps)).toBe(0);
+    writeBwVault([
+      loginItem({
+        id: "item-renamed",
+        name: "HDC_BASELINE_KEY",
+        login: { username: "vault-user-do-not-print", password: "", totp: null, uris: [] },
+        notes: null,
+      }),
+    ]);
     const second = makeDeps();
     expect(await runCli(["secrets", "list", "--check", "--baseline", baselinePath], second.deps)).toBe(1);
     expect(outputOf(second.capture)).toMatch(/HDC_BASELINE_KEY\tempty/);
+    expect(outputOf(second.capture)).not.toMatch(/empty since baseline/);
     assertNoSecrets(outputOf(second.capture));
+  });
+
+  it("refuses to write or check a baseline with zero keys", async () => {
+    const baselinePath = join(root, "baseline.json");
+    const first = makeDeps({ HDC_SECRET_BACKEND: "local" });
+    writeVault(join(root, "hdc-vault.enc"), "pw", {});
+    expect(await runCli(["secrets", "list", "--write-baseline", baselinePath], first.deps)).toBe(1);
+    expect(outputOf(first.capture)).toMatch(/zero keys/);
+    writeFileSync(
+      baselinePath,
+      `${JSON.stringify(
+        {
+          format: "hdc-secrets-baseline",
+          version: 1,
+          written_at: "2026-12-29T00:00:00.000Z",
+          vault_host: "vault.example.test",
+          store: "vaultwarden",
+          salt: "0123456789abcdef0123456789abcdef",
+          keys: [],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const second = makeDeps();
+    expect(await runCli(["secrets", "list", "--check", "--baseline", baselinePath], second.deps)).toBe(1);
+    expect(outputOf(second.capture)).toMatch(/zero keys/);
+  });
+
+  it("stops when the vault host or store differs from the baseline", async () => {
+    writeBwVault([loginItem({ id: "item-renamed", name: "HDC_BASELINE_KEY" })]);
+    const baselinePath = join(root, "baseline.json");
+    const first = makeDeps();
+    expect(await runCli(["secrets", "list", "--write-baseline", baselinePath], first.deps)).toBe(0);
+    const second = makeDeps({ HDC_VAULTWARDEN_URL: "https://other-vault.example.test" });
+    expect(await runCli(["secrets", "list", "--check", "--baseline", baselinePath], second.deps)).toBe(1);
+    const out = outputOf(second.capture);
+    expect(out).toMatch(/does not match current vault host/);
+    expect(out).not.toMatch(/HDC_BASELINE_KEY\tchanged/);
+    assertNoSecrets(out);
+  });
+
+  it("names the local store when Vaultwarden was expected", async () => {
+    writeBwVault([loginItem({ id: "item-renamed", name: "HDC_BASELINE_KEY" })]);
+    const baselinePath = join(root, "baseline.json");
+    const first = makeDeps();
+    expect(await runCli(["secrets", "list", "--write-baseline", baselinePath], first.deps)).toBe(0);
+    const second = makeDeps({
+      HDC_SECRET_BACKEND: "auto",
+      HDC_VAULTWARDEN_URL: "https://vault.example.test",
+      HDC_VAULTWARDEN_EMAIL: "",
+    });
+    expect(await runCli(["secrets", "list", "--check", "--baseline", baselinePath], second.deps)).toBe(1);
+    const out = outputOf(second.capture);
+    expect(out.split("\n")[0]).toMatch(/store: local \(Vaultwarden was expected but the backend resolved to local\)/);
+    expect(out).toMatch(/Vaultwarden was expected but the backend resolved to local/);
+    expect(out).toMatch(/does not match current vault host/);
+    assertNoSecrets(out);
   });
 
   it("reads a CRLF baseline and reports new names without failing", async () => {
@@ -344,7 +456,7 @@ describe("secrets baseline and references check", () => {
     writeFileSync(join(cfgDir, "config.json"), configBody);
   }
 
-  it("reports a missing config-only key as required for an enabled deployment", async () => {
+  it("reports a missing config-only key as undecided for an enabled deployment", async () => {
     writeBwVault([loginItem({ id: "item-renamed", name: "HDC_PRESENT_KEY" })]);
     writeFixtureClump(
       JSON.stringify(
@@ -363,15 +475,75 @@ describe("secrets baseline and references check", () => {
       ),
     );
     const { deps, capture } = makeDeps();
-    expect(await runCli(["secrets", "list", "--check", "--references"], deps)).toBe(1);
+    expect(await runCli(["secrets", "list", "--check", "--references"], deps)).toBe(0);
     const out = outputOf(capture);
-    expect(out).toContain("missing but required:");
+    expect(out).toContain("missing and optional or could not be decided:");
     expect(out).toContain("HDC_CONFIG_ONLY_KEY");
     expect(out).toContain("password_vault_key");
     expect(out).toContain("plaintext secret fields");
     expect(out).toContain("password");
-    expect(out).toMatch(/HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>/);
+    expect(out).toContain("references: missing required");
+    expect(out.indexOf("missing but required:")).toBeLessThan(out.indexOf("found:"));
+    expect(out).toMatch(/lxcRootPasswordVaultKey/);
+    expect(out).toMatch(/defaultLxcRootPasswordVaultKey/);
+    expect(out).not.toMatch(/there is no .*HDC_LXC_ROOT_PASSWORD/);
+    expect(out).toMatch(/helpers not in the table/);
+    expect(out).toContain("demo demoPasswordVaultKey");
     assertNoSecrets(out);
+  });
+
+  it("scans the real hdc-clumps tree with example configs when that tree is present", async () => {
+    const clumpsRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "hdc-clumps");
+    if (!existsSync(clumpsRoot)) return;
+    const scratch = join(root, "example-private");
+    mkdirSync(scratch, { recursive: true });
+    for (const tier of ["clients", "infrastructure", "services"]) {
+      const tierDir = join(clumpsRoot, tier);
+      if (!existsSync(tierDir)) continue;
+      for (const name of readdirSync(tierDir)) {
+        const clumpDir = join(tierDir, name);
+        const example = join(clumpDir, "config.example.json");
+        if (!existsSync(example)) continue;
+        const dest = join(scratch, "clumps", tier, name);
+        mkdirSync(dest, { recursive: true });
+        cpSync(example, join(dest, "config.json"));
+        copyExampleIncludes(clumpDir, dest);
+        // Public uptime-kuma example names include files that are not in hdc-clumps.
+        if (name === "uptime-kuma") {
+          mkdirSync(join(dest, "monitors-public"), { recursive: true });
+          mkdirSync(join(dest, "status_pages"), { recursive: true });
+          for (const rel of [
+            "monitors-public/immich.json",
+            "monitors-public/vaultwarden.json",
+            "status_pages/public-edge.json",
+          ]) {
+            if (!existsSync(join(dest, rel))) writeFileSync(join(dest, rel), "{}\n");
+          }
+        }
+      }
+    }
+    const collected = await collectSecretReferences({
+      publicRoot: join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".."),
+      env: {
+        ...process.env,
+        HDC_CLUMPS_ROOT: clumpsRoot,
+        HDC_PRIVATE_ROOT: scratch,
+      },
+    });
+    expect(collected.errors).toEqual([]);
+    for (const ref of collected.references) {
+      expect(ref.key).not.toMatch(/OBJECT|UNDEFINED|NULL/);
+    }
+    const classified = classifySecretReferences(collected.references, []);
+    expect(classified.missingRequired.length).toBeGreaterThan(0);
+    for (const row of classified.missingRequired) {
+      expect(row.reason.trim().length).toBeGreaterThan(0);
+    }
+    const hdcUser = collected.references.filter((ref) => ref.key.startsWith("HDC_USER_HDC_PASSWORD_"));
+    expect(hdcUser.length).toBeGreaterThan(0);
+    expect(hdcUser.every((ref) => ref.need !== "required" || ref.demotesRequired)).toBe(true);
+    const lxc = collected.references.filter((ref) => ref.key.startsWith("HDC_LXC_ROOT_PASSWORD_"));
+    expect(lxc.some((ref) => ref.key === "HDC_LXC_ROOT_PASSWORD_PI_HOLE_A" || ref.source === "helper")).toBe(true);
   });
 
   it("treats a broken config file as an error", async () => {

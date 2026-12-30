@@ -33,6 +33,7 @@ export function baselineFileExists(path) {
  * @property {string} name
  * @property {string} item
  * @property {"local" | "vaultwarden"} store
+ * @property {true} [empty] Set only when the item was already empty at write time. Never stores the value.
  */
 
 /**
@@ -87,7 +88,13 @@ export function parseSecretsBaseline(raw) {
       throw new Error(`baseline item hash is invalid for ${rec.name}`);
     }
     const store = rec.store === "local" ? "local" : "vaultwarden";
-    keys.push({ name: rec.name, item: rec.item, store });
+    /** @type {BaselineKeyRow} */
+    const parsed = { name: rec.name, item: rec.item, store };
+    if (rec.empty === true) parsed.empty = true;
+    keys.push(parsed);
+  }
+  if (keys.length === 0) {
+    throw new Error("baseline has zero keys");
   }
   return {
     format: SECRETS_BASELINE_FORMAT,
@@ -145,13 +152,19 @@ export function buildSecretsBaseline(results, opts) {
     if (!row.itemId) {
       throw new Error(`cannot write baseline: ${row.key} resolved without an item identity`);
     }
-    keys.push({
+    /** @type {BaselineKeyRow} */
+    const entry = {
       name: row.key,
       item: hashBaselineItemId(salt, row.itemId),
       store: row.store,
-    });
+    };
+    if (row.empty) entry.empty = true;
+    keys.push(entry);
   }
   keys.sort((a, b) => a.name.localeCompare(b.name));
+  if (keys.length === 0) {
+    throw new Error("cannot write baseline: zero keys");
+  }
   return {
     format: SECRETS_BASELINE_FORMAT,
     version: SECRETS_BASELINE_VERSION,
@@ -181,7 +194,7 @@ export function writeSecretsBaseline(path, baseline, opts = {}) {
 /**
  * @typedef {object} BaselineCheckRow
  * @property {string} key
- * @property {"ok" | "missing" | "ambiguous" | "empty" | "changed"} status
+ * @property {"ok" | "missing" | "ambiguous" | "empty" | "empty since baseline" | "changed"} status
  * @property {string} store
  * @property {string | null} via
  * @property {string[]} items
@@ -201,6 +214,9 @@ export function writeSecretsBaseline(path, baseline, opts = {}) {
  * @param {string[]} currentNames Names resolvable now, for the new-name report.
  */
 export function compareSecretsBaseline(baseline, current, currentNames) {
+  if (!baseline.keys || baseline.keys.length === 0) {
+    throw new Error("baseline has zero keys");
+  }
   const byKey = new Map(current.map((row) => [row.key, row]));
   /** @type {BaselineCheckRow[]} */
   const results = [];
@@ -229,7 +245,7 @@ export function compareSecretsBaseline(baseline, current, currentNames) {
     if (row.empty) {
       results.push({
         key: entry.name,
-        status: "empty",
+        status: entry.empty ? "empty since baseline" : "empty",
         store: row.store,
         via: row.status,
         items: row.items,
@@ -257,6 +273,26 @@ export function compareSecretsBaseline(baseline, current, currentNames) {
   }
   const baselineNames = new Set(baseline.keys.map((k) => k.name));
   const added = [...new Set(currentNames)].filter((name) => !baselineNames.has(name)).sort();
-  const failed = results.filter((r) => r.status !== "ok");
+  const failed = results.filter((r) => r.status !== "ok" && r.status !== "empty since baseline");
   return { results, added, failed };
+}
+
+/**
+ * Stop a baseline check when the vault host or store is not the one that was written.
+ * @param {{ vault_host: string; store: string }} baseline
+ * @param {{ vaultHost: string; store: string }} current
+ */
+export function baselineIdentityMismatch(baseline, current) {
+  if (baseline.vault_host !== current.vaultHost || baseline.store !== current.store) {
+    return `baseline vault host ${baseline.vault_host} store ${baseline.store} does not match current vault host ${current.vaultHost} store ${current.store}`;
+  }
+  return "";
+}
+
+/**
+ * Names recorded as already empty when the baseline was written.
+ * @param {{ keys: Array<{ name: string; empty?: boolean }> }} baseline
+ */
+export function baselineEmptyNames(baseline) {
+  return baseline.keys.filter((row) => row.empty === true).map((row) => row.name);
 }

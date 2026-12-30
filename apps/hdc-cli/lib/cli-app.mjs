@@ -39,6 +39,8 @@ import {
 import { runUsersBootstrapHdc } from "./users-bootstrap-hdc.mjs";
 import { hdcPrivateRoot, resolveRepoFile } from "./private-repo.mjs";
 import {
+  baselineEmptyNames,
+  baselineIdentityMismatch,
   buildSecretsBaseline,
   compareSecretsBaseline,
   readSecretsBaseline,
@@ -47,6 +49,7 @@ import {
 import {
   classifySecretReferences,
   collectSecretReferences,
+  formatReferencesSummary,
 } from "./secrets-references.mjs";
 import {
   filterSecretsForExport,
@@ -60,9 +63,8 @@ import {
   unlockLocalVaultPassphrase,
 } from "./secrets-backup.mjs";
 import { parseSecretsPushArgv, pushLocalSecretsToVaultwarden } from "./vaultwarden-sync.mjs";
-import { resolveSecretBackendMode } from "./secret-backend.mjs";
+import { isLocalOnlyVaultKey, resolveSecretBackendMode } from "./secret-backend.mjs";
 import { vaultwardenCliDepsFromCli } from "./vaultwarden-cli.mjs";
-import { isLocalOnlyVaultKey } from "./secret-backend.mjs";
 import { cmdMaintainDaily } from "./daily-maintain.mjs";
 import { runDocsLint } from "./docs-lint.mjs";
 import { cliAppDir } from "../paths.mjs";
@@ -571,18 +573,23 @@ Secret values are never printed.
             Write resolvable key names, a format version, a timestamp, the vault
             URL host, and a salted hash of each resolved item id. Never writes
             values, raw item ids, or usernames. Refuses to overwrite unless --force.
+            Refuses a vault with zero keys. Items that are already empty are
+            recorded with empty: true and named in the output.
   --baseline <file>
             With --check, resolve every baseline name through the same lookup
-            getSecret uses (ENV_NAME, then item name). Exit 1 if a name is missing,
-            ambiguous, empty, or resolves to a different item. New names are listed
-            and do not fail the check.
+            getSecret uses (ENV_NAME, then item name). Stops if the vault host or
+            store differs from the baseline. Exit 1 if a name is missing,
+            ambiguous, becomes empty, or resolves to a different item. An item
+            that was empty at write time is reported as empty since baseline and
+            does not fail the check. New names are listed and do not fail.
   --references
             With --check, collect key names from hdc-clumps string literals,
             *_vault_key fields in resolved configs (including $hdc.include), and
-            existing *VaultKey helpers. Reports found; missing but required; and
-            missing and optional or undecided, with file and field. Exit 1 only
-            when a required key for an enabled deployment is missing, ambiguous,
-            or empty. A config that fails to load is an error.
+            the references helper table. Reports missing but required, then
+            missing and optional or undecided, then found, with file and field.
+            Exit 1 only when a required key for an enabled deployment is missing,
+            ambiguous, or empty. A config that fails to load is an error.
+            Packages with no config and modules that fail to import are counted.
 
 Vaultwarden baseline and references checks do not fall back to the local vault.
 If Vaultwarden cannot be read, the command fails. Local bootstrap keys are labeled
@@ -1022,6 +1029,10 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
   let referenceErrors = [];
   /** @type {string[]} */
   let limits = [];
+  /** @type {string[]} */
+  let unimportedModules = [];
+  /** @type {string[]} */
+  let packagesWithoutConfig = [];
   if (opts.references) {
     try {
       const collected = await collectSecretReferences({
@@ -1032,6 +1043,8 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
       plaintext = collected.plaintext;
       referenceErrors = collected.errors;
       limits = collected.limits;
+      unimportedModules = collected.unimportedModules;
+      packagesWithoutConfig = collected.packagesWithoutConfig;
     } catch (e) {
       die(deps, `secrets list --check --references: ${/** @type {Error} */ (e).message}`);
     }
@@ -1052,8 +1065,21 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
     die(deps, `secrets list --check: ${/** @type {Error} */ (e).message}`);
   }
 
+  const storeNote = vaultwardenFallbackNote(deps.env, inspected.store);
+  if (!opts.json) {
+    deps.log(storeNote ? `store: ${inspected.store} (${storeNote})` : `store: ${inspected.store}`);
+    deps.log(`vault host: ${inspected.vaultHost}`);
+  }
   let baselineReport = null;
   if (baseline) {
+    const mismatch = baselineIdentityMismatch(baseline, {
+      vaultHost: inspected.vaultHost,
+      store: inspected.store,
+    });
+    if (mismatch) {
+      const prefix = storeNote ? `${storeNote}. ` : "";
+      die(deps, `secrets list --check --baseline: ${prefix}${mismatch}`);
+    }
     let currentNames = [];
     try {
       const listed = await access.inspectSecretKeys();
@@ -1063,7 +1089,11 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
     } catch (e) {
       die(deps, `secrets list --check --baseline: ${/** @type {Error} */ (e).message}`);
     }
-    baselineReport = compareSecretsBaseline(baseline, inspected.results, currentNames);
+    try {
+      baselineReport = compareSecretsBaseline(baseline, inspected.results, currentNames);
+    } catch (e) {
+      die(deps, `secrets list --check --baseline: ${/** @type {Error} */ (e).message}`);
+    }
   }
 
   const classified = opts.references
@@ -1085,12 +1115,21 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
             : null,
           references: classified
             ? {
+                summary: formatReferencesSummary({
+                  found: classified.found,
+                  missingRequired: classified.missingRequired,
+                  missingOther: classified.missingOther,
+                  unimportedModules,
+                  packagesWithoutConfig,
+                }),
                 found: classified.found.map(publicReferenceGroup),
                 missing_required: classified.missingRequired.map(publicReferenceGroup),
                 missing_optional_or_undecided: classified.missingOther.map(publicReferenceGroup),
                 plaintext_secret_fields: plaintext,
                 errors: referenceErrors,
                 limits,
+                unimported_modules: unimportedModules,
+                packages_without_config: packagesWithoutConfig,
               }
             : null,
         },
@@ -1099,8 +1138,25 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
       ),
     );
   } else {
-    deps.log(`store: ${inspected.store}`);
-    deps.log(`vault host: ${inspected.vaultHost}`);
+    if (classified) {
+      deps.log(
+        formatReferencesSummary({
+          found: classified.found,
+          missingRequired: classified.missingRequired,
+          missingOther: classified.missingOther,
+          unimportedModules,
+          packagesWithoutConfig,
+        }),
+      );
+      if (unimportedModules.length > 0) {
+        deps.log(`unimported modules (keys unchecked): ${unimportedModules.join("; ")}`);
+      }
+      if (packagesWithoutConfig.length > 0) {
+        deps.log(
+          `packages without config (${packagesWithoutConfig.length}): ${packagesWithoutConfig.join(", ")}`,
+        );
+      }
+    }
     if (baselineReport) {
       deps.log("baseline:");
       for (const row of baselineReport.results) {
@@ -1114,13 +1170,13 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
       else for (const name of baselineReport.added) deps.log(name);
     }
     if (classified) {
-      printReferenceGroup(deps, "found", classified.found);
       printReferenceGroup(deps, "missing but required", classified.missingRequired);
       printReferenceGroup(
         deps,
         "missing and optional or could not be decided",
         classified.missingOther,
       );
+      printReferenceGroup(deps, "found", classified.found);
       deps.log("plaintext secret fields (value not shown):");
       if (plaintext.length === 0) deps.log("(none)");
       else for (const row of plaintext) deps.log(`${row.file}\t${row.field}`);
@@ -1137,9 +1193,10 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
     die(deps, `secrets list --check --references: ${referenceErrors.length} config file(s) failed to load`);
   }
   if (baselineReport && baselineReport.failed.length > 0) {
+    const prefix = storeNote ? `${storeNote}. ` : "";
     die(
       deps,
-      `secrets list --check --baseline: ${baselineReport.failed.length} key(s) missing, ambiguous, empty, or changed`,
+      `secrets list --check --baseline: ${prefix}${baselineReport.failed.length} key(s) missing, ambiguous, empty, or changed`,
     );
   }
   if (classified && classified.missingRequired.length > 0) {
@@ -1154,6 +1211,21 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
  * @param {CliDeps} deps
  * @param {string} path
  */
+/**
+ * Vaultwarden was requested, or a Vaultwarden URL is set, but the backend resolved to local.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} store
+ */
+function vaultwardenFallbackNote(env, store) {
+  if (store !== "local") return "";
+  const raw = String(env.HDC_SECRET_BACKEND ?? "auto").trim().toLowerCase();
+  const url = String(env.HDC_VAULTWARDEN_URL ?? "").trim();
+  const expected = raw === "vaultwarden" || (raw !== "local" && url.length > 0);
+  if (!expected) return "";
+  if (resolveSecretBackendMode(env) !== "local" && raw !== "vaultwarden") return "";
+  return "Vaultwarden was expected but the backend resolved to local";
+}
+
 function readSecretsBaselineSafe(deps, path) {
   try {
     return readSecretsBaseline(path);
@@ -1295,9 +1367,17 @@ async function cmdSecrets(deps, argv) {
           store: inspected.store,
         });
         writeSecretsBaseline(writeBaseline, snapshot, { force });
+        const emptyNames = baselineEmptyNames(snapshot);
+        const storeNote = vaultwardenFallbackNote(deps.env, snapshot.store);
+        deps.log(storeNote ? `store: ${snapshot.store} (${storeNote})` : `store: ${snapshot.store}`);
         deps.log(
           `wrote baseline ${writeBaseline} (${snapshot.keys.length} key(s), vault host ${snapshot.vault_host})`,
         );
+        if (emptyNames.length > 0) {
+          deps.log(
+            `${emptyNames.length} item(s) already empty at baseline: ${emptyNames.join(", ")}`,
+          );
+        }
       } catch (e) {
         die(deps, `secrets list --write-baseline: ${/** @type {Error} */ (e).message}`);
       }

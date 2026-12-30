@@ -9,23 +9,28 @@ import {
   parseJsonc,
   resolveIncludeRelPath,
 } from "./json-config-preprocess.mjs";
+import { registerPackageHooks } from "./package/register-package-hooks.mjs";
 import { guestAgentVaultKey } from "./package/guest-agents-config.mjs";
 import { resolveWinrmPasswordVaultKey } from "./package/clients/client-config.mjs";
 import { hdcPrivateRoot, resolveRepoFile } from "./private-repo.mjs";
 import { vaultKeyForProxmoxSshPassword } from "./ssh-host-access.mjs";
 import { vaultKeyForHdcLocalPassword } from "./users-bootstrap-hdc.mjs";
+import { helperRowsForClump, tableHelperIds } from "./secrets-helper-table.mjs";
 
 const ENV_KEY_RE = /^HDC_[A-Z0-9_]+$/;
 const LITERAL_RE = /(["'`])(HDC_[A-Z0-9_]+)\1/g;
 const PLAINTEXT_SECRET_FIELD_RE =
   /^(password|passwd|secret|token|api_key|passphrase|private_key|tsig_secret|webpassword)$/i;
+const HELPER_EXPORT_RE =
+  /export\s+(?:async\s+)?function\s+((?:\w*VaultKey\w*)|(?:vaultKey\w*))\s*\(/g;
 
 export const SECRETS_REFERENCE_LIMITS = [
   "Names built at runtime from CLI flags, prompts, or process environment are not visible.",
-  "Template strings and string concatenation are not expanded unless a *VaultKey helper is exported and the config supplies the parts that helper reads.",
-  "There is no per-system HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID> helper. LXC create uses shared HDC_PROXMOX_LXC_ROOT_PASSWORD, a plaintext proxmox.lxc.password field, or a prompt.",
+  "Template strings and string concatenation are not expanded.",
+  "Only helpers listed in the references helper table are called. A helper that is not in the table is named in the limits and is not invoked.",
+  "LXC create uses lxcRootPasswordVaultKey: an explicit proxmox.lxc.password_vault_key, otherwise defaultLxcRootPasswordVaultKey (HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>). postfix-relay requires the explicit key. A missing vault value falls back to plaintext proxmox.lxc.password, HDC_PROXMOX_LXC_ROOT_PASSWORD, or a prompt, so those keys are optional.",
   "Inventory sidecar ids that never appear in a scanned clump config are not turned into per-system vault keys.",
-  "A helper that throws, or a clump module that fails to import, is skipped and listed under limits for that run.",
+  "A helper that throws is skipped and listed under limits for that run. A clump module that fails to import is non-fatal, and its keys are unchecked.",
 ];
 
 /**
@@ -77,6 +82,8 @@ function walkFiles(dir, visit) {
  * @property {string} field
  * @property {"required" | "optional" | "undecided"} need
  * @property {string} source
+ * @property {string} reason
+ * @property {boolean} [demotesRequired]
  */
 
 /**
@@ -107,6 +114,7 @@ function collectLiterals(file, text, out) {
       field: "string literal",
       need: "undecided",
       source: "literal",
+      reason: "string literal in package code; the caller was not classified",
     });
   }
 }
@@ -115,7 +123,7 @@ function collectLiterals(file, text, out) {
  * @param {unknown} node
  * @param {string} file
  * @param {string} fieldPath
- * @param {"required" | "optional"} need
+ * @param {"required" | "optional" | "undecided"} need
  * @param {SecretReference[]} out
  * @param {Array<{ file: string; field: string }>} plaintext
  */
@@ -128,19 +136,19 @@ function walkConfigNode(node, file, fieldPath, need, out, plaintext) {
   }
   if (!isObject(node)) return;
   const obj = /** @type {Record<string, unknown>} */ (node);
-  const localNeed =
-    fieldPath === "deployments" || fieldPath.startsWith("deployments[")
-      ? need
-      : need;
   for (const [key, value] of Object.entries(obj)) {
     if (key === HDC_INCLUDE_KEY) continue;
     const path = fieldPath ? `${fieldPath}.${key}` : key;
     const vaultKeyField = key === "vault_key" || key.endsWith("_vault_key");
     const vaultKeyList = key === "vault_keys" || key.endsWith("_vault_keys");
+    const reason =
+      need === "optional"
+        ? "config names this vault key on a disabled deployment"
+        : "config names this vault key; missing-secret behavior was not classified";
     if (vaultKeyField && typeof value === "string" && value.trim()) {
       const name = value.trim();
       if (ENV_KEY_RE.test(name)) {
-        addRef(out, { key: name, file, field: path, need: localNeed, source: "config" });
+        addRef(out, { key: name, file, field: path, need, source: "config", reason });
       }
       continue;
     }
@@ -151,8 +159,9 @@ function walkConfigNode(node, file, fieldPath, need, out, plaintext) {
             key: item.trim(),
             file,
             field: `${path}[${i}]`,
-            need: localNeed,
+            need,
             source: "config",
+            reason,
           });
         }
       });
@@ -169,22 +178,21 @@ function walkConfigNode(node, file, fieldPath, need, out, plaintext) {
     }
     if (key === "deployments" && Array.isArray(value)) {
       value.forEach((dep, i) => {
-        const depNeed = deploymentEnabled(dep) ? "required" : "optional";
+        const depNeed = deploymentEnabled(dep) ? "undecided" : "optional";
         walkConfigNode(dep, file, `deployments[${i}]`, depNeed, out, plaintext);
       });
       continue;
     }
-    walkConfigNode(value, file, path, localNeed, out, plaintext);
+    walkConfigNode(value, file, path, need, out, plaintext);
   }
 }
 
 /**
  * Follow $hdc.include from a config file and scan each source file.
- * Load failures are thrown by the caller via the real config loader.
  * @param {string} publicRoot
  * @param {string} startRel
  * @param {NodeJS.ProcessEnv} env
- * @param {"required" | "optional"} packageNeed
+ * @param {"required" | "optional" | "undecided"} packageNeed
  * @param {SecretReference[]} out
  * @param {Array<{ file: string; field: string }>} plaintext
  * @param {Set<string>} visited
@@ -207,7 +215,7 @@ function scanConfigSources(publicRoot, startRel, env, packageNeed, out, plaintex
  * @param {string} baseRel
  * @param {string} publicRoot
  * @param {NodeJS.ProcessEnv} env
- * @param {"required" | "optional"} packageNeed
+ * @param {"required" | "optional" | "undecided"} packageNeed
  * @param {SecretReference[]} out
  * @param {Array<{ file: string; field: string }>} plaintext
  * @param {Set<string>} visited
@@ -245,9 +253,9 @@ function collectIncludes(node, baseRel, publicRoot, env, packageNeed, out, plain
 function packageNeedFromConfig(data) {
   if (!isObject(data)) return /** @type {const} */ ("required");
   const deployments = /** @type {Record<string, unknown>} */ (data).deployments;
-  if (!Array.isArray(deployments) || deployments.length === 0) return /** @type {const} */ ("required");
+  if (!Array.isArray(deployments) || deployments.length === 0) return /** @type {const} */ ("undecided");
   return deployments.some((dep) => deploymentEnabled(dep))
-    ? /** @type {const} */ ("required")
+    ? /** @type {const} */ ("undecided")
     : /** @type {const} */ ("optional");
 }
 
@@ -259,6 +267,11 @@ function keysFromHelperResult(value) {
   if (typeof value === "string" && ENV_KEY_RE.test(value.trim())) return [value.trim()];
   if (Array.isArray(value)) {
     return value.flatMap((item) => keysFromHelperResult(item));
+  }
+  if (isObject(value)) {
+    return Object.values(/** @type {Record<string, unknown>} */ (value)).flatMap((item) =>
+      keysFromHelperResult(item),
+    );
   }
   return [];
 }
@@ -272,186 +285,416 @@ function instanceLetterFromSystemId(systemId) {
 }
 
 /**
- * Call exported *VaultKey helpers with config parts. Does not copy each helper's naming rule.
- * @param {string} clumpDir
  * @param {unknown} data
- * @param {string} configFile
- * @param {"required" | "optional"} packageNeed
- * @param {SecretReference[]} out
- * @param {string[]} limits
+ * @returns {Record<string, unknown>[]}
  */
-async function collectHelperKeys(clumpDir, data, configFile, packageNeed, out, limits) {
+function deploymentsOf(data) {
+  if (!isObject(data)) return [];
+  const deployments = /** @type {Record<string, unknown>} */ (data).deployments;
+  if (!Array.isArray(deployments)) return [];
+  return deployments.filter((dep) => isObject(dep)).map((dep) => /** @type {Record<string, unknown>} */ (dep));
+}
+
+/**
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, unknown> | null} dep
+ * @param {string} blockKey
+ */
+function serviceBlock(data, dep, blockKey) {
+  if (!blockKey) return {};
+  const parts = blockKey.split(".");
+  /** @type {unknown} */
+  let fromDep = dep;
+  /** @type {unknown} */
+  let fromDefaults = isObject(data.defaults) ? data.defaults : null;
+  /** @type {unknown} */
+  let fromRoot = data;
+  for (const part of parts) {
+    fromDep = isObject(fromDep) ? /** @type {Record<string, unknown>} */ (fromDep)[part] : undefined;
+    fromDefaults = isObject(fromDefaults)
+      ? /** @type {Record<string, unknown>} */ (fromDefaults)[part]
+      : undefined;
+    fromRoot = isObject(fromRoot) ? /** @type {Record<string, unknown>} */ (fromRoot)[part] : undefined;
+  }
+  const base = isObject(fromDefaults) ? fromDefaults : isObject(fromRoot) ? fromRoot : {};
+  if (!isObject(fromDep)) return /** @type {Record<string, unknown>} */ (base);
+  return { .../** @type {Record<string, unknown>} */ (base), .../** @type {Record<string, unknown>} */ (fromDep) };
+}
+
+/**
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, unknown>} dep
+ */
+function mergedLxc(data, dep) {
+  const defaults = isObject(data.defaults) ? data.defaults : {};
+  const defaultProxmox = isObject(defaults.proxmox) ? defaults.proxmox : {};
+  const depProxmox = isObject(dep.proxmox) ? dep.proxmox : {};
+  const defaultLxc = isObject(defaultProxmox.lxc) ? defaultProxmox.lxc : {};
+  const depLxc = isObject(depProxmox.lxc) ? depProxmox.lxc : {};
+  return { ...defaultLxc, ...depLxc };
+}
+
+/**
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, unknown>} dep
+ */
+function deploymentMode(data, dep) {
+  if (typeof dep.mode === "string" && dep.mode.trim()) return dep.mode.trim();
+  const defaults = isObject(data.defaults) ? data.defaults : {};
+  if (typeof defaults.mode === "string" && defaults.mode.trim()) return defaults.mode.trim();
+  return "";
+}
+
+/**
+ * @param {"required" | "optional" | "undecided"} tableNeed
+ * @param {boolean} enabled
+ * @returns {"required" | "optional" | "undecided"}
+ */
+function needForDeployment(tableNeed, enabled) {
+  if (!enabled) return "optional";
+  return tableNeed;
+}
+
+/**
+ * @param {string} clumpDir
+ * @param {string} clumpId
+ * @returns {string[]}
+ */
+function unlistedHelpers(clumpDir, clumpId) {
+  const listed = tableHelperIds();
   /** @type {string[]} */
-  const modules = [];
+  const names = [];
   walkFiles(clumpDir, (path) => {
-    if (!path.endsWith(".mjs") || path.endsWith(".test.mjs")) return;
+    if (!path.endsWith(".mjs") && !path.endsWith(".js")) return;
+    if (path.endsWith(".test.mjs") || path.endsWith(".test.js")) return;
     let text = "";
     try {
       text = readFileSync(path, "utf8");
     } catch {
       return;
     }
-    if (/export\s+(async\s+)?function\s+\w*VaultKey\w*\s*\(/.test(text) || /export\s+function\s+vaultKey\w*\s*\(/.test(text)) {
-      modules.push(path);
+    HELPER_EXPORT_RE.lastIndex = 0;
+    let match;
+    while ((match = HELPER_EXPORT_RE.exec(text))) {
+      const exportName = match[1];
+      if (listed.has(`${clumpId}:${exportName}`) || listed.has(`*:${exportName}`)) continue;
+      names.push(`${clumpId} ${exportName}`);
     }
   });
+  return [...new Set(names)].sort();
+}
 
-  const blocks = [];
-  if (isObject(data)) {
-    blocks.push(data);
-    const obj = /** @type {Record<string, unknown>} */ (data);
-    if (isObject(obj.defaults)) blocks.push(obj.defaults);
-    for (const value of Object.values(obj)) {
-      if (isObject(value)) blocks.push(value);
-    }
+/**
+ * @param {string} moduleId
+ * @param {string} clumpDir
+ */
+function modulePathFor(moduleId, clumpDir) {
+  if (moduleId.startsWith("hdc:")) return moduleId;
+  return join(clumpDir, moduleId);
+}
+
+/**
+ * @param {Map<string, Record<string, Function>>} cache
+ * @param {string} modulePath
+ * @param {string[]} unimported
+ * @param {string[]} limits
+ */
+async function loadHelperModule(cache, modulePath, unimported, limits) {
+  if (cache.has(modulePath)) return cache.get(modulePath) ?? null;
+  if (modulePath === "hdc:users-bootstrap-hdc") {
+    const mod = { vaultKeyForHdcLocalPassword };
+    cache.set(modulePath, mod);
+    return mod;
   }
-  const deployments =
-    isObject(data) && Array.isArray(/** @type {Record<string, unknown>} */ (data).deployments)
-      ? /** @type {unknown[]} */ (/** @type {Record<string, unknown>} */ (data).deployments)
-      : [];
+  if (modulePath === "hdc:ssh-host-access") {
+    const mod = { vaultKeyForProxmoxSshPassword };
+    cache.set(modulePath, mod);
+    return mod;
+  }
+  if (modulePath === "hdc:client-config") {
+    const mod = { resolveWinrmPasswordVaultKey };
+    cache.set(modulePath, mod);
+    return mod;
+  }
+  if (modulePath === "hdc:guest-agents-config") {
+    const mod = { guestAgentVaultKey };
+    cache.set(modulePath, mod);
+    return mod;
+  }
+  try {
+    const mod = await import(pathToFileURL(modulePath).href);
+    cache.set(modulePath, mod);
+    return mod;
+  } catch (e) {
+    const message = `${modulePath}: ${/** @type {Error} */ (e).message}`;
+    if (!unimported.includes(message)) unimported.push(message);
+    limits.push(`unimported module (keys unchecked): ${message}`);
+    cache.set(modulePath, /** @type {any} */ (null));
+    return null;
+  }
+}
 
-  for (const modPath of modules) {
-    let mod;
+/**
+ * @param {object} ctx
+ * @param {import("./secrets-helper-table.mjs").HelperTableRow} row
+ * @param {Record<string, unknown>} data
+ * @param {string} configFile
+ * @param {string} clumpDir
+ * @param {string} publicRoot
+ * @param {NodeJS.ProcessEnv} env
+ * @param {SecretReference[]} out
+ * @param {string[]} limits
+ * @param {string[]} unimported
+ * @param {Map<string, Record<string, Function>>} cache
+ */
+async function applyHelperRow(ctx, row, data, configFile, clumpDir, publicRoot, env, out, limits, unimported, cache) {
+  if (row.args === "not-invoked") {
+    limits.push(`${row.clump} ${row.exportName}: ${row.reason}`);
+    return;
+  }
+  const modulePath = modulePathFor(row.module, clumpDir);
+  const mod = await loadHelperModule(cache, modulePath, unimported, limits);
+  if (!mod) return;
+  const exported = mod[row.exportName];
+  if (typeof exported !== "function") {
+    limits.push(`${row.clump} ${row.exportName} is in the helper table but was not exported by ${row.module}`);
+    return;
+  }
+
+  const deployments = deploymentsOf(data);
+  const packageEnabled = packageNeedFromConfig(data) === "required";
+
+  /**
+   * @param {unknown[]} args
+   * @param {boolean} enabled
+   * @param {string} field
+   */
+  const call = (args, enabled, field) => {
+    let result;
     try {
-      mod = await import(pathToFileURL(modPath).href);
+      result = exported(...args);
     } catch (e) {
-      limits.push(`could not import ${modPath}: ${/** @type {Error} */ (e).message}`);
-      continue;
+      limits.push(`${row.clump} ${row.exportName} threw: ${/** @type {Error} */ (e).message}`);
+      return;
     }
-    for (const [name, exported] of Object.entries(mod)) {
-      if (typeof exported !== "function") continue;
-      if (!/VaultKey/i.test(name)) continue;
-      /** @type {unknown[][]} */
-      const attempts = [[]];
-      for (const block of blocks) attempts.push([block]);
-      for (const dep of deployments) {
-        if (!isObject(dep)) continue;
-        const rec = /** @type {Record<string, unknown>} */ (dep);
-        const sid = typeof rec.system_id === "string" ? rec.system_id : "";
-        const letter =
-          typeof rec.instance === "string" && rec.instance.trim()
-            ? rec.instance.trim()
-            : instanceLetterFromSystemId(sid);
-        attempts.push([dep]);
-        if (sid) attempts.push([sid]);
-        for (const block of blocks) {
-          if (letter) attempts.push([block, letter]);
-        }
+    if (result && typeof result.then === "function") {
+      limits.push(`${row.clump} ${row.exportName} returned a promise and was skipped`);
+      return;
+    }
+    const need = needForDeployment(row.need, enabled);
+    for (const key of keysFromHelperResult(result)) {
+      addRef(out, {
+        key,
+        file: modulePath.startsWith("hdc:") ? configFile : modulePath,
+        field,
+        need,
+        source: "helper",
+        reason: enabled ? row.reason : `${row.reason}; deployment is disabled`,
+        demotesRequired: Boolean(row.demotesRequired) && enabled,
+      });
+    }
+  };
+
+  if (row.args === "none") {
+    call([], packageEnabled, row.exportName);
+    return;
+  }
+  if (row.args === "config") {
+    call([data], packageEnabled, row.exportName);
+    return;
+  }
+  if (row.args === "proxmox-host") {
+    const clusters = Array.isArray(data.clusters) ? data.clusters : [];
+    for (const cluster of clusters) {
+      if (!isObject(cluster)) continue;
+      const hosts = Array.isArray(cluster.hosts) ? cluster.hosts : [];
+      for (const host of hosts) {
+        if (!isObject(host) || typeof host.id !== "string" || !host.id.trim()) continue;
+        call([host.id.trim()], true, "clusters[].hosts[].id → vaultKeyForProxmoxSshPassword");
       }
-      for (const args of attempts) {
-        let result;
-        try {
-          result = exported(...args);
-        } catch {
-          continue;
-        }
-        if (result && typeof result.then === "function") continue;
-        for (const key of keysFromHelperResult(result)) {
+    }
+    return;
+  }
+  if (row.args === "winrm") {
+    const hosts = Array.isArray(data.hosts) ? data.hosts : [];
+    for (const host of hosts) {
+      if (!isObject(host) || !isObject(host.auth)) continue;
+      call([host.auth], true, "hosts[].auth → resolveWinrmPasswordVaultKey");
+    }
+    return;
+  }
+  if (row.args === "guest-agent") {
+    const provision = isObject(data.provision) ? data.provision : null;
+    const agents = provision && isObject(provision.guest_agents) ? provision.guest_agents : null;
+    if (!agents) return;
+    if (isObject(agents.crowdsec)) {
+      call(
+        [agents.crowdsec, "enroll_key_vault_key", "HDC_CROWDSEC_ENROLL_KEY"],
+        true,
+        "provision.guest_agents.crowdsec → guestAgentVaultKey",
+      );
+    }
+    if (isObject(agents.wazuh)) {
+      call(
+        [agents.wazuh, "registration_password_vault_key", "HDC_WAZUH_AGENT_PASSWORD"],
+        true,
+        "provision.guest_agents.wazuh → guestAgentVaultKey",
+      );
+    }
+    return;
+  }
+  if (row.args === "discord-app") {
+    const apps = Array.isArray(data.applications) ? data.applications : [];
+    for (const app of apps) {
+      if (!isObject(app) || typeof app.id !== "string" || !app.id.trim()) continue;
+      const explicit =
+        typeof app.bot_token_vault_key === "string" && app.bot_token_vault_key.trim()
+          ? app.bot_token_vault_key.trim()
+          : "";
+      if (explicit && ENV_KEY_RE.test(explicit)) {
+        addRef(out, {
+          key: explicit,
+          file: configFile,
+          field: "applications[].bot_token_vault_key",
+          need: "undecided",
+          source: "config",
+          reason: "config overrides the Discord bot token vault key",
+        });
+        continue;
+      }
+      call([app.id.trim()], true, "applications[].id → defaultBotTokenVaultKey");
+    }
+    return;
+  }
+  if (row.args === "gcp-app") {
+    const apps = Array.isArray(data.applications) ? data.applications : [];
+    const defaults = isObject(data.defaults) ? data.defaults : {};
+    const suffix = defaults.vault_id_suffix_from_app_id !== false;
+    for (const app of apps) {
+      if (!isObject(app) || typeof app.id !== "string" || !app.id.trim()) continue;
+      const vault = isObject(app.vault) ? app.vault : {};
+      const idKey = typeof vault.client_id_key === "string" ? vault.client_id_key.trim() : "";
+      const secretKey = typeof vault.client_secret_key === "string" ? vault.client_secret_key.trim() : "";
+      if (idKey || secretKey) {
+        for (const key of [idKey, secretKey]) {
+          if (!ENV_KEY_RE.test(key)) continue;
           addRef(out, {
             key,
-            file: modPath,
-            field: name,
-            need: packageNeed,
-            source: "helper",
+            file: configFile,
+            field: "applications[].vault",
+            need: "undecided",
+            source: "config",
+            reason: "config overrides the GCP OAuth vault key",
           });
         }
+        continue;
       }
+      call([app.id.trim(), suffix], true, "applications[].id → defaultVaultKeysForApp");
     }
+    return;
   }
-
-  if (!isObject(data)) return;
-  const cfg = /** @type {Record<string, unknown>} */ (data);
-  for (const dep of deployments) {
-    if (!isObject(dep)) continue;
-    const rec = /** @type {Record<string, unknown>} */ (dep);
-    const sid = typeof rec.system_id === "string" ? rec.system_id.trim() : "";
-    if (!sid) continue;
-    const need = deploymentEnabled(dep) ? "required" : "optional";
-    addRef(out, {
-      key: vaultKeyForHdcLocalPassword(sid),
-      file: configFile,
-      field: "deployments[].system_id → vaultKeyForHdcLocalPassword",
-      need,
-      source: "helper",
-    });
-  }
-
-  const clusters = Array.isArray(cfg.clusters) ? cfg.clusters : [];
-  for (const cluster of clusters) {
-    if (!isObject(cluster)) continue;
-    const hosts = Array.isArray(/** @type {Record<string, unknown>} */ (cluster).hosts)
-      ? /** @type {unknown[]} */ (/** @type {Record<string, unknown>} */ (cluster).hosts)
-      : [];
-    for (const host of hosts) {
-      if (!isObject(host)) continue;
-      const id = /** @type {Record<string, unknown>} */ (host).id;
-      if (typeof id !== "string" || !id.trim()) continue;
-      addRef(out, {
-        key: vaultKeyForProxmoxSshPassword(id),
-        file: configFile,
-        field: "clusters[].hosts[].id → vaultKeyForProxmoxSshPassword",
-        need: packageNeed,
-        source: "helper",
-      });
+  if (row.args === "homepage-token") {
+    const homepage = serviceBlock(data, null, "homepage");
+    const widget = isObject(homepage.proxmox_widget) ? homepage.proxmox_widget : null;
+    const accountId =
+      widget && typeof widget.service_account_id === "string" ? widget.service_account_id.trim() : "";
+    if (!accountId) return;
+    const proxmox = loadSiblingConfig(publicRoot, env, "infrastructure", "proxmox");
+    if (!proxmox) {
+      limits.push("homepage tokenVaultKeyForServiceAccount skipped: proxmox config was not loaded");
+      return;
     }
+    call([proxmox, accountId], packageEnabled, "homepage.proxmox_widget.service_account_id → tokenVaultKeyForServiceAccount");
+    return;
   }
 
-  const hosts = Array.isArray(cfg.hosts) ? cfg.hosts : [];
-  for (const host of hosts) {
-    if (!isObject(host)) continue;
-    const auth = /** @type {Record<string, unknown>} */ (host).auth;
-    if (!isObject(auth)) continue;
-    addRef(out, {
-      key: resolveWinrmPasswordVaultKey(/** @type {Record<string, unknown>} */ (auth)),
-      file: configFile,
-      field: "hosts[].auth → resolveWinrmPasswordVaultKey",
-      need: packageNeed,
-      source: "helper",
-    });
-  }
-
-  const provision = isObject(cfg.provision) ? /** @type {Record<string, unknown>} */ (cfg.provision) : null;
-  const agents = provision && isObject(provision.guest_agents) ? provision.guest_agents : null;
-  if (isObject(agents)) {
-    const ga = /** @type {Record<string, unknown>} */ (agents);
-    if (isObject(ga.crowdsec)) {
-      addRef(out, {
-        key: guestAgentVaultKey(ga.crowdsec, "enroll_key_vault_key", "HDC_CROWDSEC_ENROLL_KEY"),
-        file: configFile,
-        field: "provision.guest_agents.crowdsec → guestAgentVaultKey",
-        need: packageNeed,
-        source: "helper",
-      });
+  const targets = deployments.length > 0 ? deployments : [null];
+  for (const dep of targets) {
+    const enabled = dep ? deploymentEnabled(dep) : packageEnabled;
+    const sid = dep && typeof dep.system_id === "string" ? dep.system_id.trim() : "";
+    const letter =
+      dep && typeof dep.instance === "string" && dep.instance.trim()
+        ? dep.instance.trim()
+        : instanceLetterFromSystemId(sid);
+    if (row.args === "system-id" || row.args === "synology") {
+      if (!sid) continue;
+      if (row.args === "system-id" && row.exportName === "defaultLxcRootPasswordVaultKey") {
+        if (!dep || !isLxcDeployment(data, dep)) continue;
+        const lxc = mergedLxc(data, dep);
+        if (typeof lxc.password_vault_key === "string" && lxc.password_vault_key.trim()) continue;
+      }
+      if (row.exportName === "vaultKeyForHdcLocalPassword" && !sid) continue;
+      call([sid], enabled, `deployments[].system_id → ${row.exportName}`);
+      continue;
     }
-    if (isObject(ga.wazuh)) {
-      addRef(out, {
-        key: guestAgentVaultKey(
-          ga.wazuh,
-          "registration_password_vault_key",
-          "HDC_WAZUH_AGENT_PASSWORD",
-        ),
-        file: configFile,
-        field: "provision.guest_agents.wazuh → guestAgentVaultKey",
-        need: packageNeed,
-        source: "helper",
-      });
+    if (row.args === "lxc") {
+      if (!dep || !isLxcDeployment(data, dep) || !sid) continue;
+      const lxc = mergedLxc(data, dep);
+      const requireExplicit = ctx.clumpId === "postfix-relay";
+      call(
+        [lxc, sid, { requireExplicitVaultKey: requireExplicit }],
+        enabled,
+        "deployments[].proxmox.lxc → lxcRootPasswordVaultKey",
+      );
+      continue;
+    }
+    if (row.args === "windows") {
+      const block = serviceBlock(data, dep, row.block || "windows_desktop");
+      if (!isObject(block) || Object.keys(block).length === 0) continue;
+      call([{ windowsDesktop: block }], enabled, `${row.exportName}(windows_desktop)`);
+      continue;
+    }
+    if (row.args === "block-letter") {
+      const block = serviceBlock(data, dep, row.block || "");
+      call([block, letter], enabled, `${row.exportName}(${row.block}, letter)`);
+      continue;
+    }
+    if (row.args === "block" || row.args === "asterisk-twilio") {
+      const block = serviceBlock(data, dep, row.block || "");
+      call([block], enabled, `${row.exportName}(${row.block || "config"})`);
     }
   }
 }
 
 /**
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, unknown>} dep
+ */
+function isLxcDeployment(data, dep) {
+  const mode = deploymentMode(data, dep);
+  if (mode === "proxmox-lxc") return true;
+  if (mode && mode !== "proxmox-lxc") return false;
+  const lxc = mergedLxc(data, dep);
+  return Object.keys(lxc).length > 0;
+}
+
+/**
+ * @param {string} publicRoot
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} tier
+ * @param {string} id
+ */
+function loadSiblingConfig(publicRoot, env, tier, id) {
+  const manifests = discoverAllClumpManifests(publicRoot, env);
+  const match = manifests.find((m) => m.dir.replace(/\\/g, "/").endsWith(`/${tier}/${id}`));
+  if (!match) return null;
+  const loaded = tryLoadClumpConfigFromClumpRoot(match.dir, {
+    publicRoot,
+    env,
+    bootstrapFromExample: false,
+  });
+  if (!loaded.ok || !isObject(loaded.data)) return null;
+  return /** @type {Record<string, unknown>} */ (loaded.data);
+}
+
+/**
  * Collect vault key references from hdc-clumps code and resolved configs.
- * A config that exists and fails to load is an error.
+ * A config that exists and fails to load is an error. A missing config is reported, not skipped silently.
  *
  * @param {{ publicRoot: string; env?: NodeJS.ProcessEnv }} opts
- * @returns {Promise<{
- *   references: SecretReference[];
- *   plaintext: Array<{ file: string; field: string }>;
- *   errors: string[];
- *   limits: string[];
- * }>}
  */
 export async function collectSecretReferences(opts) {
+  registerPackageHooks(import.meta.url);
   const publicRoot = opts.publicRoot;
   const env = opts.env ?? process.env;
   /** @type {SecretReference[]} */
@@ -462,6 +705,13 @@ export async function collectSecretReferences(opts) {
   const errors = [];
   /** @type {string[]} */
   const limits = [...SECRETS_REFERENCE_LIMITS];
+  /** @type {string[]} */
+  const unimportedModules = [];
+  /** @type {string[]} */
+  const packagesWithoutConfig = [];
+  /** @type {string[]} */
+  const unlisted = [];
+  const moduleCache = new Map();
 
   const manifests = discoverAllClumpManifests(publicRoot, env);
   if (manifests.length === 0) {
@@ -469,6 +719,7 @@ export async function collectSecretReferences(opts) {
   }
 
   for (const manifest of manifests) {
+    const clumpId = manifestIdOf(manifest);
     walkFiles(manifest.dir, (path) => {
       if (!path.endsWith(".mjs") && !path.endsWith(".js")) return;
       if (path.endsWith(".test.mjs") || path.endsWith(".test.js")) return;
@@ -482,12 +733,17 @@ export async function collectSecretReferences(opts) {
       collectLiterals(path, text, references);
     });
 
+    unlisted.push(...unlistedHelpers(manifest.dir, clumpId));
+
     const loaded = tryLoadClumpConfigFromClumpRoot(manifest.dir, {
       publicRoot,
       env,
       bootstrapFromExample: false,
     });
-    if (loaded.missing) continue;
+    if (loaded.missing) {
+      packagesWithoutConfig.push(clumpId);
+      continue;
+    }
     if (!loaded.ok) {
       errors.push(`config failed to load: ${loaded.path}: ${loaded.error ?? "unknown error"}`);
       continue;
@@ -495,28 +751,69 @@ export async function collectSecretReferences(opts) {
 
     const packageNeed = packageNeedFromConfig(loaded.data);
     try {
-      scanConfigSources(
-        publicRoot,
-        loaded.rel,
-        env,
-        packageNeed,
-        references,
-        plaintext,
-        new Set(),
-      );
+      scanConfigSources(publicRoot, loaded.rel, env, packageNeed, references, plaintext, new Set());
     } catch (e) {
       errors.push(`config failed to load: ${loaded.path}: ${/** @type {Error} */ (e).message}`);
       continue;
     }
 
-    await collectHelperKeys(
-      manifest.dir,
-      loaded.data,
-      loaded.path,
-      packageNeed,
-      references,
-      limits,
+    if (!isObject(loaded.data)) continue;
+    const data = /** @type {Record<string, unknown>} */ (loaded.data);
+    const rows = [
+      ...helperRowsForClump(clumpId),
+      ...helperRowsForClump("proxmox").filter(
+        (row) => row.args === "lxc" || row.exportName === "defaultLxcRootPasswordVaultKey",
+      ),
+    ];
+    const seenRows = new Set();
+    for (const row of rows) {
+      const rowId = `${row.clump}:${row.module}:${row.exportName}`;
+      if (seenRows.has(rowId)) continue;
+      seenRows.add(rowId);
+      if (row.exportName === "vaultKeyForHdcLocalPassword") {
+        // Applies to every package deployment.
+      } else if (row.clump === "*") {
+        if (clumpId !== rowOwner(row)) continue;
+      } else if (row.clump === "proxmox" && (row.args === "lxc" || row.exportName === "defaultLxcRootPasswordVaultKey")) {
+        // LXC helpers apply to every LXC deployment.
+      } else if (row.clump !== clumpId) {
+        continue;
+      }
+      const proxmoxDir = proxmoxClumpDir(manifests);
+      const moduleDir =
+        row.clump === "proxmox" && !row.module.startsWith("hdc:")
+          ? proxmoxDir || manifest.dir
+          : manifest.dir;
+      if (row.clump === "proxmox" && !row.module.startsWith("hdc:") && !proxmoxDir) {
+        limits.push(`${row.exportName} skipped: proxmox clump was not discovered`);
+        continue;
+      }
+      await applyHelperRow(
+        { clumpId },
+        row,
+        data,
+        loaded.path,
+        moduleDir,
+        publicRoot,
+        env,
+        references,
+        limits,
+        unimportedModules,
+        moduleCache,
+      );
+    }
+  }
+
+  if (unlisted.length > 0) {
+    limits.push(`helpers not in the table (not called): ${[...new Set(unlisted)].sort().join(", ")}`);
+  }
+  if (packagesWithoutConfig.length > 0) {
+    limits.push(
+      `packages with no config (${packagesWithoutConfig.length}): ${packagesWithoutConfig.join(", ")}`,
     );
+  }
+  if (unimportedModules.length > 0) {
+    limits.push(`unimported modules (${unimportedModules.length}): keys from those modules are unchecked`);
   }
 
   const privateRoot = hdcPrivateRoot(publicRoot, env);
@@ -524,12 +821,49 @@ export async function collectSecretReferences(opts) {
     limits.push("hdc-private was not found, so private clump configs were not scanned.");
   }
 
-  return { references, plaintext, errors, limits };
+  return {
+    references,
+    plaintext,
+    errors,
+    limits,
+    unimportedModules,
+    packagesWithoutConfig,
+  };
+}
+
+/**
+ * @param {{ dir: string; raw?: Record<string, unknown> }} manifest
+ */
+function manifestIdOf(manifest) {
+  const raw = manifest.raw;
+  if (raw && typeof raw.id === "string" && raw.id.trim()) return raw.id.trim();
+  const parts = manifest.dir.replace(/\\/g, "/").split("/");
+  return parts[parts.length - 1] || manifest.dir;
+}
+
+/**
+ * @param {Array<{ dir: string }>} manifests
+ */
+function proxmoxClumpDir(manifests) {
+  const match = manifests.find((m) => m.dir.replace(/\\/g, "/").endsWith("/infrastructure/proxmox"));
+  return match ? match.dir : "";
+}
+
+/**
+ * Platform rows are owned by one clump except the hdc password helper.
+ * @param {import("./secrets-helper-table.mjs").HelperTableRow} row
+ */
+function rowOwner(row) {
+  if (row.exportName === "vaultKeyForHdcLocalPassword") return "";
+  if (row.exportName === "vaultKeyForProxmoxSshPassword") return "proxmox";
+  if (row.exportName === "resolveWinrmPasswordVaultKey") return "windows";
+  if (row.exportName === "guestAgentVaultKey") return "proxmox";
+  return row.clump;
 }
 
 /**
  * Classify inspected keys into the three report groups.
- * A key is required if any reference for it is required.
+ * A key is required if any reference is required, unless an enabled helper marks the same key optional because hdc generates it or falls back.
  *
  * @param {SecretReference[]} references
  * @param {Array<{ key: string; status: string; empty: boolean; store: string }>} inspected
@@ -544,7 +878,7 @@ export function classifySecretReferences(references, inspected) {
     grouped.set(ref.key, list);
   }
 
-  /** @type {Array<{ key: string; refs: SecretReference[]; store: string }>} */
+  /** @type {Array<{ key: string; refs: SecretReference[]; store: string; reason: string }>} */
   const found = [];
   /** @type {Array<{ key: string; refs: SecretReference[]; reason: string }>} */
   const missingRequired = [];
@@ -553,24 +887,48 @@ export function classifySecretReferences(references, inspected) {
 
   for (const [key, refs] of [...grouped.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const row = byKey.get(key);
-    const required = refs.some((r) => r.need === "required");
+    const demoted = refs.some((r) => r.demotesRequired);
+    const requiredRefs = refs.filter((r) => r.need === "required");
+    const required = requiredRefs.length > 0 && !demoted;
+    const reason = required
+      ? requiredRefs.map((r) => r.reason).filter(Boolean)[0] || "required reference"
+      : refs.map((r) => r.reason).filter(Boolean)[0] || "optional or undecided";
     const ok =
       row &&
       (row.status === "field" || row.status === "name" || row.status === "local") &&
       !row.empty;
     if (ok && row) {
-      found.push({ key, refs, store: row.store });
+      found.push({ key, refs, store: row.store, reason });
       continue;
     }
-    let reason = "missing";
-    if (row?.status === "ambiguous") reason = "ambiguous";
-    else if (row?.empty) reason = "empty";
-    const entry = { key, refs, reason };
+    let statusReason = "missing";
+    if (row?.status === "ambiguous") statusReason = "ambiguous";
+    else if (row?.empty) statusReason = "empty";
+    const entry = { key, refs, reason: `${statusReason}; ${reason}` };
     if (required) missingRequired.push(entry);
     else missingOther.push(entry);
   }
 
   return { found, missingRequired, missingOther };
+}
+
+/**
+ * @param {{
+ *   found: unknown[];
+ *   missingRequired: unknown[];
+ *   missingOther: unknown[];
+ *   unimportedModules: string[];
+ *   packagesWithoutConfig: string[];
+ * }} counts
+ */
+export function formatReferencesSummary(counts) {
+  return (
+    `references: missing required ${counts.missingRequired.length}, ` +
+    `missing optional or undecided ${counts.missingOther.length}, ` +
+    `found ${counts.found.length}, ` +
+    `unimported modules ${counts.unimportedModules.length}, ` +
+    `packages without config ${counts.packagesWithoutConfig.length}`
+  );
 }
 
 /**
