@@ -57,8 +57,16 @@ describe("vaultwarden-sync", () => {
           status: 0,
           stdout: JSON.stringify([{ id: "item-1", name: "HDC_EXISTING", organizationId: ORG_ID }]),
         },
-        "get password item-1": { status: 0, stdout: "old-val" },
-        "list items --search HDC_NEW": { status: 0, stdout: "[]" },
+        "get item item-1": {
+          status: 0,
+          stdout: JSON.stringify({
+            id: "item-1",
+            name: "HDC_EXISTING",
+            organizationId: ORG_ID,
+            login: { username: "HDC_EXISTING", password: "old-val", uris: [] },
+          }),
+        },
+        "list items": { status: 0, stdout: "[]" },
         "create item": {
           status: 0,
           stdout: JSON.stringify({ id: "item-new", name: "HDC_NEW", organizationId: ORG_ID }),
@@ -185,7 +193,7 @@ describe("vaultwarden-sync", () => {
             status: 0,
             stdout: JSON.stringify([{ id: "item-empty", name: "HDC_EMPTY", organizationId: ORG_ID }]),
           },
-          "get password item-empty": { status: 1, stderr: "No password available for this login." },
+          "get password item-empty": { status: 1, stderr: "Not found." },
           "get item item-empty": {
             status: 0,
             stdout: JSON.stringify({

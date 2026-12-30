@@ -53,6 +53,73 @@ describe("createVaultAccess secret backend", () => {
     expect(spawnSync).not.toHaveBeenCalled();
   });
 
+  it("auto backend does not use the local vault when get item returns Not found", async () => {
+    root = mkdtempSync(join(tmpdir(), "hdc-va-"));
+    writeVault(join(root, "vault.enc"), "p", {
+      HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass",
+      HDC_HOMEPAGE_HA_TOKEN: "local-token",
+    });
+    const ORG_ID = "org-1111-aaaa-bbbb-cccc";
+    const COLL_ID = "coll-2222-dddd-eeee-ffff";
+    const spawnSync = vi.fn((exe, args) => {
+      const key = args.join(" ");
+      if (key === "--version" || key === "bw --version") {
+        return { status: 0, stdout: "2024.1.0", stderr: "" };
+      }
+      if (key === "config server https://vault.example.test") {
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (key === "login --check") return { status: 0, stdout: "", stderr: "" };
+      if (key === "unlock --passwordenv BW_PASSWORD --raw") {
+        return { status: 0, stdout: "session-key", stderr: "" };
+      }
+      if (key === "list organizations") {
+        return { status: 0, stdout: JSON.stringify([{ id: ORG_ID, name: "HDC" }]), stderr: "" };
+      }
+      if (key === `list org-collections --organizationid ${ORG_ID}`) {
+        return { status: 0, stdout: JSON.stringify([{ id: COLL_ID, name: "HDC" }]), stderr: "" };
+      }
+      if (key === `list items --collectionid ${COLL_ID}`) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            {
+              id: "item-ha",
+              name: "Home Assistant token",
+              organizationId: ORG_ID,
+              fields: [{ name: "ENV_NAME", value: "HDC_HOMEPAGE_HA_TOKEN", type: 0 }],
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      if (key === "get password item-ha") {
+        return { status: 1, stdout: "", stderr: "Not found." };
+      }
+      if (key === "get item item-ha") {
+        return { status: 1, stdout: "", stderr: "Not found." };
+      }
+      return { status: 1, stdout: "", stderr: `unexpected: ${key}` };
+    });
+    const deps = makeDeps({
+      envVars: {
+        HDC_VAULT_PASSPHRASE: "p",
+        HDC_SECRET_BACKEND: "auto",
+        HDC_VAULTWARDEN_URL: "https://vault.example.test",
+        HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+        HDC_VAULTWARDEN_ORGANIZATION_ID: ORG_ID,
+        HDC_VAULTWARDEN_COLLECTION_ID: COLL_ID,
+      },
+      spawnSync,
+    });
+    const a = createVaultAccess(vaultDepsFromCli(deps));
+    await expect(a.getSecret("HDC_HOMEPAGE_HA_TOKEN")).rejects.toThrow(/bw get item item-ha failed: Not found/);
+    expect(deps._capture.warn.some((m) => m.includes("using local vault"))).toBe(false);
+    expect(spawnSync.mock.calls.some((c) => Array.isArray(c[1]) && c[1][0] === "get" && c[1][1] === "password")).toBe(
+      false,
+    );
+  });
+
   it("auto backend falls back to local vault when bw missing", async () => {
     root = mkdtempSync(join(tmpdir(), "hdc-va-"));
     writeVault(join(root, "vault.enc"), "p", { HDC_X: "local-val" });

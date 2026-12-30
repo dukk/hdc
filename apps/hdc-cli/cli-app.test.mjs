@@ -544,7 +544,7 @@ describe("runCli", () => {
           stdout: JSON.stringify([{ id: COLL_ID, name: "HDC" }]),
         },
         [`list items --collectionid ${COLL_ID}`]: { status: 0, stdout: "[]" },
-        [`list items --search HDC_PUSH_ME --organizationid ${ORG_ID}`]: { status: 0, stdout: "[]" },
+        "list items": { status: 0, stdout: "[]" },
       };
       const hit = responses[key];
       if (hit) {

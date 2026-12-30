@@ -149,12 +149,17 @@ describe("confirmed secret save and full delete", () => {
     });
   });
 
-  it("setSecret still falls back to the local vault when a Vaultwarden edit fails", async () => {
+  it("setSecret does not fall back to the local vault when a Vaultwarden edit fails", async () => {
     writeBwVault([loginItem({ id: "item-rotate", name: "HDC_ROTATE" })]);
-    const { access } = makeAccess({ FAKE_BW_EDIT_FAIL: "1" });
-    await access.setSecret("HDC_ROTATE", NEW_VALUE);
+    writeVault(localVault, "pw", {
+      HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass",
+      HDC_ROTATE: OLD_VALUE,
+    });
+    const { access, capture } = makeAccess({ FAKE_BW_EDIT_FAIL: "1" });
+    await expect(access.setSecret("HDC_ROTATE", NEW_VALUE)).rejects.toThrow(/bw edit item failed/);
     expect(storedItems()[0].login.password).toBe(OLD_VALUE);
-    expect(localSecrets().HDC_ROTATE).toBe(NEW_VALUE);
+    expect(localSecrets().HDC_ROTATE).toBe(OLD_VALUE);
+    expect(capture.warn.join("\n")).not.toMatch(/using local vault|saving .* to local vault/);
   });
 
   it("rejects a failed edit of an existing key and leaves both copies unchanged", async () => {

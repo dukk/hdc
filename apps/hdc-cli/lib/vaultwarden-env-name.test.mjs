@@ -764,4 +764,107 @@ describe("vaultwarden ENV_NAME lookup via fake bw", () => {
     expect(forced.updatedKeys).toContain(key);
     expect(storedItems()[0].login.uris.map((u) => u.uri)).toEqual(desired);
   });
+
+  it("reads a renamed login item and a renamed secure note without get password", () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-login-renamed",
+        name: "Home Assistant token",
+        fields: [{ name: "ENV_NAME", value: "HDC_HOMEPAGE_HA_TOKEN", type: 0 }],
+        login: { username: "ha", password: "ha-login-secret", totp: null, uris: [] },
+      }),
+      {
+        object: "item",
+        id: "item-note-renamed",
+        type: 2,
+        name: "Audiobookshelf admin token",
+        organizationId: ORG_ID,
+        collectionIds: [COLL_ID],
+        favorite: false,
+        folderId: null,
+        notes: "note-only-secret",
+        deletedDate: null,
+        login: null,
+        secureNote: { type: 0 },
+        fields: [{ name: "ENV_NAME", value: "HDC_HOMEPAGE_AUDIOBOOKSHELF_TOKEN", type: 0 }],
+      },
+    ]);
+    const deps = makeDeps({ FAKE_BW_STRIP_LIST_SECRETS: "1" });
+    expect(bwGetPassword(deps, "sess", "HDC_HOMEPAGE_HA_TOKEN")).toBe("ha-login-secret");
+    clearBwSessionProcessCache();
+    expect(bwGetPassword(makeDeps({ FAKE_BW_STRIP_LIST_SECRETS: "1" }), "sess", "HDC_HOMEPAGE_AUDIOBOOKSHELF_TOKEN")).toBe(
+      "note-only-secret",
+    );
+    const calls = argvLines().map((args) => args.join(" "));
+    expect(calls.some((line) => line.startsWith("get password"))).toBe(false);
+    expect(calls.some((line) => line === "get item item-note-renamed")).toBe(true);
+  });
+
+  it("does not read a secret that lives only in a custom field", () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-field-secret",
+        name: "Custom field token",
+        fields: [
+          { name: "ENV_NAME", value: "HDC_FIELD_ONLY", type: 0 },
+          { name: "TOKEN", value: "field-secret", type: 1 },
+        ],
+        login: { username: "x", password: "", totp: null, uris: [] },
+        notes: null,
+      }),
+    ]);
+    expect(bwGetPassword(makeDeps(), "sess", "HDC_FIELD_ONLY")).toBeNull();
+  });
+
+  it("ignores a trashed duplicate when the live item has the same ENV_NAME", () => {
+    writeVaultFile([
+      loginItem({
+        id: "item-trashed-dup",
+        name: "Old homepage token",
+        deletedDate: "2026-01-01T00:00:00.000Z",
+        fields: [{ name: "ENV_NAME", value: "HDC_HOMEPAGE_HA_TOKEN", type: 0 }],
+        login: { username: "x", password: "trashed-secret", totp: null, uris: [] },
+      }),
+      loginItem({
+        id: "item-live-dup",
+        name: "Homepage HA token",
+        fields: [{ name: "ENV_NAME", value: "HDC_HOMEPAGE_HA_TOKEN", type: 0 }],
+        login: { username: "x", password: "live-secret", totp: null, uris: [] },
+      }),
+    ]);
+    expect(bwGetPassword(makeDeps(), "sess", "HDC_HOMEPAGE_HA_TOKEN")).toBe("live-secret");
+  });
+
+  it("getSecret does not fall back to the local vault when a renamed note resolves", async () => {
+    writeVaultFile([
+      {
+        object: "item",
+        id: "item-note-live",
+        type: 2,
+        name: "Audiobookshelf admin token",
+        organizationId: ORG_ID,
+        collectionIds: [COLL_ID],
+        notes: "vaultwarden-note",
+        deletedDate: null,
+        login: null,
+        fields: [{ name: "ENV_NAME", value: "HDC_HOMEPAGE_AUDIOBOOKSHELF_TOKEN", type: 0 }],
+      },
+    ]);
+    const vaultPath = join(root, "hdc-vault.enc");
+    writeVault(vaultPath, "pw", {
+      HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass",
+      HDC_HOMEPAGE_AUDIOBOOKSHELF_TOKEN: "local-should-not-win",
+    });
+    const deps = makeDeps({
+      HDC_VAULT_PASSPHRASE: "pw",
+      HDC_SECRET_BACKEND: "auto",
+      FAKE_BW_STRIP_LIST_SECRETS: "1",
+    });
+    deps.defaultVaultPath = () => vaultPath;
+    deps.existsSync = () => true;
+    const access = createVaultAccess(vaultDepsFromCli(deps));
+    await expect(access.getSecret("HDC_HOMEPAGE_AUDIOBOOKSHELF_TOKEN")).resolves.toBe("vaultwarden-note");
+    expect(deps._capture.warn.join("\n")).not.toMatch(/using local vault/);
+    expect(argvLines().some((args) => args[0] === "get" && args[1] === "password")).toBe(false);
+  });
 });

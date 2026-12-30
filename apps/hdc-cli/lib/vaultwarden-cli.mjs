@@ -338,6 +338,31 @@ export function isVaultwardenAmbiguityError(e) {
 }
 
 /**
+ * True when Vaultwarden itself could not be reached or unlocked.
+ * A resolved item that `bw get item` cannot read is not an outage.
+ * @param {unknown} e
+ * @returns {boolean}
+ */
+export function isVaultwardenBackendOutage(e) {
+  const msg = (e instanceof Error ? e.message : String(e)).toLowerCase();
+  if (msg.includes("is ambiguous")) return false;
+  if (msg.includes("bw get item") && msg.includes("not found")) return false;
+  return (
+    msg.includes("bw not found") ||
+    msg.includes("bitwarden cli") ||
+    msg.includes("list items failed") ||
+    msg.includes("unlock failed") ||
+    msg.includes("login failed") ||
+    msg.includes("login --apikey failed") ||
+    msg.includes("vault is locked") ||
+    msg.includes("not logged in") ||
+    msg.includes("config server failed") ||
+    msg.includes("list organizations") ||
+    msg.includes("session that failed validation")
+  );
+}
+
+/**
  * @param {string} key
  * @param {Array<Record<string, unknown>>} matches
  * @param {"field" | "name"} kind
@@ -518,7 +543,13 @@ export function findBwItemByKey(deps, items, key) {
 function bwGetItem(deps, session, itemId) {
   const r = spawnBw(deps, ["get", "item", itemId], { capture: true, session });
   if (!r.ok || !r.stdout) {
-    throw new Error(`bw get item failed: ${r.stderr || r.stdout || "unknown error"}`);
+    const detail = (r.stderr || r.stdout || "unknown error").trim();
+    // A by-id miss is not a backend outage. Name the id so callers do not
+    // treat "Not found." as a reason to read the local vault.
+    if (/not found/i.test(detail)) {
+      throw new Error(`bw get item ${itemId} failed: Not found.`);
+    }
+    throw new Error(`bw get item ${itemId} failed: ${detail}`);
   }
   try {
     const parsed = JSON.parse(r.stdout);
@@ -528,7 +559,8 @@ function bwGetItem(deps, session, itemId) {
     return /** @type {Record<string, unknown>} */ (parsed);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    throw new Error(`bw get item returned invalid JSON: ${msg}`);
+    if (msg.startsWith("bw get item ")) throw e;
+    throw new Error(`bw get item ${itemId} returned invalid JSON: ${msg}`);
   }
 }
 
@@ -1138,7 +1170,10 @@ function bwFindItemId(deps, session, itemName, organizationId) {
     const item = bwFindOrgFullItem(deps, session, itemName, organizationId);
     return item && typeof item.id === "string" ? item.id : null;
   }
-  const r = spawnBw(deps, ["list", "items", "--search", itemName], { capture: true, session });
+  // Personal vault: list every item, then use the same ENV_NAME / name resolver.
+  // `list items --search <key>` only matches name and username, so a renamed
+  // item whose descriptive name does not contain the old key would be missed.
+  const r = spawnBw(deps, ["list", "items"], { capture: true, session });
   if (!r.ok) {
     throw new Error(`bw list items failed: ${r.stderr || r.stdout || "unknown error"}`);
   }
@@ -1149,6 +1184,24 @@ function bwFindItemId(deps, session, itemName, organizationId) {
   });
   const found = findBwItemByKey(deps, items, itemName).item;
   return found && typeof found.id === "string" ? found.id : null;
+}
+
+/**
+ * Read the hdc secret from an already-resolved item. Prefer the list payload;
+ * if password and notes are absent, re-read with `bw get item <id>`.
+ * Never calls `bw get password`: that command returns "Not found." for secure
+ * notes and for logins with an empty password.
+ *
+ * @param {VaultwardenCliDeps} deps
+ * @param {string} session
+ * @param {Record<string, unknown>} item
+ * @returns {string | null}
+ */
+function bwSecretFromResolvedItem(deps, session, item) {
+  const fromList = extractSecretFromBwItem(item);
+  if (typeof fromList === "string" && fromList.length > 0) return fromList;
+  if (typeof item.id !== "string" || !item.id) return null;
+  return extractSecretFromBwItem(bwGetItem(deps, session, item.id));
 }
 
 /**
@@ -1235,27 +1288,8 @@ export function extractLoginCredentialsFromBwItem(item) {
 export function bwGetPassword(deps, session, itemName) {
   const { organizationId } = resolveBwOrgContext(deps, session);
   const cachedItem = bwFindOrgFullItem(deps, session, itemName, organizationId);
-  if (cachedItem) {
-    const fromList = extractSecretFromBwItem(cachedItem);
-    if (typeof fromList === "string" && fromList.length > 0) return fromList;
-  }
-  const itemId = cachedItem && typeof cachedItem.id === "string" ? cachedItem.id : bwFindItemId(deps, session, itemName, organizationId);
-  if (!itemId) return null;
-  const r = spawnBw(deps, ["get", "password", itemId], { capture: true, session });
-  if (r.ok && r.stdout.length > 0) return r.stdout;
-  if (!r.ok) {
-    const msg = (r.stderr || r.stdout || "").toLowerCase();
-    if (msg.includes("multiple objects") || msg.includes("more than one")) {
-      throw new Error(
-        `bw get password failed for ${itemName}: multiple items matched (${r.stderr || r.stdout})`,
-      );
-    }
-    if (msg.includes("no password available")) {
-      return extractSecretFromBwItem(bwGetItem(deps, session, itemId));
-    }
-    throw new Error(`bw get password failed for ${itemName}: ${r.stderr || r.stdout || "unknown error"}`);
-  }
-  return extractSecretFromBwItem(bwGetItem(deps, session, itemId));
+  if (!cachedItem) return null;
+  return bwSecretFromResolvedItem(deps, session, cachedItem);
 }
 
 /**
@@ -1547,7 +1581,7 @@ export function bwDeleteItem(deps, session, itemName) {
 
 /**
  * Read all hdc secrets from the HDC organization collection in one `list items` call when possible.
- * Falls back to per-item `get password` / `get item` when list payload lacks decrypted fields.
+ * Falls back to `bw get item <id>` when the list payload lacks password and notes.
  *
  * @param {VaultwardenCliDeps} deps
  * @param {string} session
@@ -1589,7 +1623,7 @@ export function bwReadOrgSecretsDetailed(deps, session) {
     if (!resolved.item || (resolved.status !== "field" && resolved.status !== "name")) continue;
     let val = extractSecretFromBwItem(resolved.item);
     if (val === null && typeof resolved.item.id === "string") {
-      val = bwGetPassword(deps, session, key);
+      val = bwSecretFromResolvedItem(deps, session, resolved.item);
     }
     if (typeof val === "string" && val.length > 0) secrets[key] = val;
   }
