@@ -53,6 +53,129 @@ describe("createVaultAccess secret backend", () => {
     expect(spawnSync).not.toHaveBeenCalled();
   });
 
+  it("auto backend uses the local vault when a resolved item has no password or notes", async () => {
+    root = mkdtempSync(join(tmpdir(), "hdc-va-"));
+    writeVault(join(root, "vault.enc"), "p", {
+      HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass",
+      HDC_EMPTY_SHELL: "local-shell-value",
+    });
+    const ORG_ID = "org-1111-aaaa-bbbb-cccc";
+    const COLL_ID = "coll-2222-dddd-eeee-ffff";
+    const emptyItem = {
+      id: "item-empty",
+      name: "Intentionally empty shell",
+      organizationId: ORG_ID,
+      fields: [{ name: "ENV_NAME", value: "HDC_EMPTY_SHELL", type: 0 }],
+      login: { username: "HDC_EMPTY_SHELL", password: "", uris: [] },
+      notes: null,
+    };
+    const spawnSync = vi.fn((exe, args) => {
+      const key = args.join(" ");
+      if (key === "--version" || key === "bw --version") {
+        return { status: 0, stdout: "2024.1.0", stderr: "" };
+      }
+      if (key === "config server https://vault.example.test") {
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (key === "login --check") return { status: 0, stdout: "", stderr: "" };
+      if (key === "unlock --passwordenv BW_PASSWORD --raw") {
+        return { status: 0, stdout: "session-key", stderr: "" };
+      }
+      if (key === "list organizations") {
+        return { status: 0, stdout: JSON.stringify([{ id: ORG_ID, name: "HDC" }]), stderr: "" };
+      }
+      if (key === `list org-collections --organizationid ${ORG_ID}`) {
+        return { status: 0, stdout: JSON.stringify([{ id: COLL_ID, name: "HDC" }]), stderr: "" };
+      }
+      if (key === `list items --collectionid ${COLL_ID}`) {
+        return { status: 0, stdout: JSON.stringify([emptyItem]), stderr: "" };
+      }
+      if (key === "get item item-empty") {
+        return { status: 0, stdout: JSON.stringify(emptyItem), stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: `unexpected: ${key}` };
+    });
+    const deps = makeDeps({
+      envVars: {
+        HDC_VAULT_PASSPHRASE: "p",
+        HDC_SECRET_BACKEND: "auto",
+        HDC_VAULTWARDEN_URL: "https://vault.example.test",
+        HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+        HDC_VAULTWARDEN_ORGANIZATION_ID: ORG_ID,
+        HDC_VAULTWARDEN_COLLECTION_ID: COLL_ID,
+      },
+      spawnSync,
+    });
+    const a = createVaultAccess(vaultDepsFromCli(deps));
+    await expect(a.getSecret("HDC_EMPTY_SHELL")).resolves.toBe("local-shell-value");
+    expect(
+      deps._capture.warn.some(
+        (m) =>
+          m.includes("HDC_EMPTY_SHELL") &&
+          m.includes("no password or notes") &&
+          m.includes("using local vault copy"),
+      ),
+    ).toBe(true);
+  });
+
+  it("auto backend uses the local login password when a resolved login item has no password", async () => {
+    root = mkdtempSync(join(tmpdir(), "hdc-va-"));
+    writeVault(join(root, "vault.enc"), "p", {
+      HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass",
+      HDC_MESHCENTRAL_USER: "local-login-pass",
+    });
+    const ORG_ID = "org-1111-aaaa-bbbb-cccc";
+    const COLL_ID = "coll-2222-dddd-eeee-ffff";
+    const emptyLogin = {
+      id: "item-login-empty",
+      name: "MeshCentral user",
+      organizationId: ORG_ID,
+      fields: [{ name: "ENV_NAME", value: "HDC_MESHCENTRAL_USER", type: 0 }],
+      login: { username: "mc-admin", password: "", uris: [] },
+    };
+    const spawnSync = vi.fn((exe, args) => {
+      const key = args.join(" ");
+      if (key === "--version" || key === "bw --version") {
+        return { status: 0, stdout: "2024.1.0", stderr: "" };
+      }
+      if (key === "config server https://vault.example.test") {
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (key === "login --check") return { status: 0, stdout: "", stderr: "" };
+      if (key === "unlock --passwordenv BW_PASSWORD --raw") {
+        return { status: 0, stdout: "session-key", stderr: "" };
+      }
+      if (key === "list organizations") {
+        return { status: 0, stdout: JSON.stringify([{ id: ORG_ID, name: "HDC" }]), stderr: "" };
+      }
+      if (key === `list org-collections --organizationid ${ORG_ID}`) {
+        return { status: 0, stdout: JSON.stringify([{ id: COLL_ID, name: "HDC" }]), stderr: "" };
+      }
+      if (key === `list items --collectionid ${COLL_ID}`) {
+        return { status: 0, stdout: JSON.stringify([emptyLogin]), stderr: "" };
+      }
+      if (key === "get item item-login-empty") {
+        return { status: 0, stdout: JSON.stringify(emptyLogin), stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: `unexpected: ${key}` };
+    });
+    const deps = makeDeps({
+      envVars: {
+        HDC_VAULT_PASSPHRASE: "p",
+        HDC_SECRET_BACKEND: "auto",
+        HDC_VAULTWARDEN_URL: "https://vault.example.test",
+        HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+        HDC_VAULTWARDEN_ORGANIZATION_ID: ORG_ID,
+        HDC_VAULTWARDEN_COLLECTION_ID: COLL_ID,
+      },
+      spawnSync,
+    });
+    const a = createVaultAccess(vaultDepsFromCli(deps));
+    await expect(
+      a.getSecretLogin("HDC_MESHCENTRAL_USER", { fallbackUsername: "mc-admin" }),
+    ).resolves.toEqual({ username: "mc-admin", password: "local-login-pass" });
+  });
+
   it("auto backend does not use the local vault when get item returns Not found", async () => {
     root = mkdtempSync(join(tmpdir(), "hdc-va-"));
     writeVault(join(root, "vault.enc"), "p", {

@@ -384,9 +384,16 @@ export function createVaultAccess(deps) {
         return cur;
       }
 
-      if (isAutoSecretBackend(deps.env) && !bwItemExistsInOrg(vwCli, session, key)) {
+      if (isAutoSecretBackend(deps.env)) {
         const localVal = await getSecretLocal(key, { ...options, optional: true });
-        if (localVal) return localVal;
+        if (localVal) {
+          if (bwItemExistsInOrg(vwCli, session, key)) {
+            deps.warn(
+              `Vaultwarden item ${key} has no password or notes; using local vault copy.`,
+            );
+          }
+          return localVal;
+        }
       }
 
       if (optional) return "";
@@ -459,7 +466,7 @@ export function createVaultAccess(deps) {
         );
         const creds = bwGetLoginCredentials(vwCli, session, key);
         if (creds) return creds;
-        if (isAutoSecretBackend(deps.env) && !bwItemExistsInOrg(vwCli, session, key)) {
+        if (isAutoSecretBackend(deps.env)) {
           const localCreds = await fromLocalPassword();
           if (localCreds) return localCreds;
         }
