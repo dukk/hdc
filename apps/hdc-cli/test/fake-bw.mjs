@@ -133,6 +133,16 @@ if (args[0] === "list" && args[1] === "items") {
       return name.includes(q) || user.includes(q);
     });
   }
+  if (process.env.FAKE_BW_STRIP_LIST_SECRETS === "1") {
+    items = items.map((it) => {
+      const copy = { ...it };
+      if (copy.login && typeof copy.login === "object") {
+        copy.login = { ...copy.login, password: null };
+      }
+      copy.notes = null;
+      return copy;
+    });
+  }
   process.stdout.write(`${JSON.stringify(items)}\n`);
   process.exit(0);
 }
@@ -164,9 +174,11 @@ if (args[0] === "get" && args[1] === "password") {
   const vault = loadVault();
   const items = (vault.items ?? []).filter((it) => visible(it, false));
   const item = resolveOne(args[2], items);
+  // Real bw get password filters to Login items with a non-empty password.
+  // Secure notes and empty logins fail that filter, and the CLI prints "Not found."
   const password = item?.login && typeof item.login === "object" ? item.login.password : null;
-  if (typeof password !== "string" || password.length === 0) {
-    fail("No password available for this login.");
+  if (item?.type !== 1 || typeof password !== "string" || password.length === 0) {
+    fail("Not found.");
   }
   process.stdout.write(`${password}\n`);
   process.exit(0);

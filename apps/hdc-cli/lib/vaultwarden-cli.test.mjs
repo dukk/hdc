@@ -425,10 +425,22 @@ describe("vaultwarden-cli", () => {
           status: 0,
           stdout: JSON.stringify([{ id: "item-1", name: "HDC_X", organizationId: ORG_ID }]),
         },
-        "get password item-1": { status: 0, stdout: "secret-value" },
+        "get password item-1": { status: 1, stderr: "Not found." },
+        "get item item-1": {
+          status: 0,
+          stdout: JSON.stringify({
+            id: "item-1",
+            name: "HDC_X",
+            organizationId: ORG_ID,
+            login: { username: "HDC_X", password: "secret-value", uris: [] },
+          }),
+        },
       },
     });
     expect(bwGetPassword(deps, "sess", "HDC_X")).toBe("secret-value");
+    expect(deps.spawnSync.mock.calls.some((c) => c[1]?.[0] === "get" && c[1]?.[1] === "password")).toBe(
+      false,
+    );
   });
 
   it("bwGetPassword returns null when login item has no password", () => {
@@ -442,7 +454,7 @@ describe("vaultwarden-cli", () => {
         },
         "get password item-empty": {
           status: 1,
-          stderr: "No password available for this login.",
+          stderr: "Not found.",
         },
         "get item item-empty": {
           status: 0,
@@ -458,7 +470,7 @@ describe("vaultwarden-cli", () => {
     expect(bwGetPassword(deps, "sess", "HDC_ADMIN_USER_PASSWORD")).toBeNull();
   });
 
-  it("bwGetPassword falls back to secure note body when password command fails", () => {
+  it("bwGetPassword reads a secure note via get item and never calls get password", () => {
     const deps = makeDeps({
       responses: {
         [`list items --collectionid ${COLL_ID}`]: {
@@ -467,7 +479,7 @@ describe("vaultwarden-cli", () => {
         },
         "get password item-note": {
           status: 1,
-          stderr: "No password available for this login.",
+          stderr: "Not found.",
         },
         "get item item-note": {
           status: 0,
@@ -482,13 +494,29 @@ describe("vaultwarden-cli", () => {
       },
     });
     expect(bwGetPassword(deps, "sess", "HDC_NOTE")).toBe("note-secret");
+    expect(deps.spawnSync.mock.calls.some((c) => c[1]?.[0] === "get" && c[1]?.[1] === "password")).toBe(
+      false,
+    );
+  });
+
+  it("bwGetPassword treats Not found on get item as an error that names the item id", () => {
+    const deps = makeDeps({
+      responses: {
+        [`list items --collectionid ${COLL_ID}`]: {
+          status: 0,
+          stdout: JSON.stringify([{ id: "item-gone", name: "HDC_GONE", organizationId: ORG_ID }]),
+        },
+        "get item item-gone": { status: 1, stderr: "Not found." },
+      },
+    });
+    expect(() => bwGetPassword(deps, "sess", "HDC_GONE")).toThrow(/bw get item item-gone failed: Not found/);
   });
 
   it("bwSetPassword creates org login item and assigns collection", () => {
     const deps = makeDeps({
       responses: {
         [`list items --collectionid ${COLL_ID}`]: { status: 0, stdout: "[]" },
-        "list items --search HDC_Y": { status: 0, stdout: "[]" },
+        "list items": { status: 0, stdout: "[]" },
         "create item": {
           status: 0,
           stdout: JSON.stringify({ id: "item-new", name: "HDC_Y", organizationId: ORG_ID }),
@@ -558,7 +586,7 @@ describe("vaultwarden-cli", () => {
     const deps = makeDeps({
       responses: {
         [`list items --collectionid ${COLL_ID}`]: { status: 0, stdout: "[]" },
-        "list items --search HDC_URI": { status: 0, stdout: "[]" },
+        "list items": { status: 0, stdout: "[]" },
         "create item": {
           status: 0,
           stdout: JSON.stringify({ id: "item-uri", name: "HDC_URI", organizationId: ORG_ID }),
