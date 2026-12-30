@@ -251,12 +251,24 @@ function collectIncludes(node, baseRel, publicRoot, env, packageNeed, out, plain
  * @param {unknown} data
  */
 function packageNeedFromConfig(data) {
-  if (!isObject(data)) return /** @type {const} */ ("required");
+  if (!isObject(data)) return /** @type {const} */ ("undecided");
   const deployments = /** @type {Record<string, unknown>} */ (data).deployments;
   if (!Array.isArray(deployments) || deployments.length === 0) return /** @type {const} */ ("undecided");
   return deployments.some((dep) => deploymentEnabled(dep))
     ? /** @type {const} */ ("undecided")
     : /** @type {const} */ ("optional");
+}
+
+/**
+ * Whether the package has at least one enabled deployment.
+ * A config with no deployments array is enabled. This is separate from need.
+ * @param {unknown} data
+ */
+function packageIsEnabled(data) {
+  if (!isObject(data)) return true;
+  const deployments = /** @type {Record<string, unknown>} */ (data).deployments;
+  if (!Array.isArray(deployments) || deployments.length === 0) return true;
+  return deployments.some((dep) => deploymentEnabled(dep));
 }
 
 /**
@@ -293,6 +305,30 @@ function deploymentsOf(data) {
   const deployments = /** @type {Record<string, unknown>} */ (data).deployments;
   if (!Array.isArray(deployments)) return [];
   return deployments.filter((dep) => isObject(dep)).map((dep) => /** @type {Record<string, unknown>} */ (dep));
+}
+
+/**
+ * Deployments to scan. A config with no deployments array is one enabled target.
+ * @param {Record<string, unknown>} data
+ * @returns {Array<Record<string, unknown> | null>}
+ */
+function helperTargets(data) {
+  const deployments = deploymentsOf(data);
+  if (deployments.length > 0) return deployments;
+  if (!isObject(data)) return [null];
+  const deploy = isObject(data.deploy) ? data.deploy : null;
+  const systemId =
+    (typeof data.system_id === "string" && data.system_id.trim()) ||
+    (deploy && typeof deploy.system_id === "string" && deploy.system_id.trim()) ||
+    "";
+  if (!systemId && !isObject(data.proxmox)) return [null];
+  return [
+    {
+      ...data,
+      system_id: systemId || data.system_id,
+      enabled: data.enabled,
+    },
+  ];
 }
 
 /**
@@ -446,8 +482,9 @@ async function loadHelperModule(cache, modulePath, unimported, limits) {
  * @param {string[]} limits
  * @param {string[]} unimported
  * @param {Map<string, Record<string, Function>>} cache
+ * @param {string[]} configGaps
  */
-async function applyHelperRow(ctx, row, data, configFile, clumpDir, publicRoot, env, out, limits, unimported, cache) {
+async function applyHelperRow(ctx, row, data, configFile, clumpDir, publicRoot, env, out, limits, unimported, cache, configGaps) {
   if (row.args === "not-invoked") {
     limits.push(`${row.clump} ${row.exportName}: ${row.reason}`);
     return;
@@ -461,8 +498,7 @@ async function applyHelperRow(ctx, row, data, configFile, clumpDir, publicRoot, 
     return;
   }
 
-  const deployments = deploymentsOf(data);
-  const packageEnabled = packageNeedFromConfig(data) === "required";
+  const packageEnabled = packageIsEnabled(data);
 
   /**
    * @param {unknown[]} args
@@ -474,7 +510,17 @@ async function applyHelperRow(ctx, row, data, configFile, clumpDir, publicRoot, 
     try {
       result = exported(...args);
     } catch (e) {
-      limits.push(`${row.clump} ${row.exportName} threw: ${/** @type {Error} */ (e).message}`);
+      const message = /** @type {Error} */ (e).message;
+      if (
+        ctx.clumpId === "postfix-relay" &&
+        row.exportName === "lxcRootPasswordVaultKey" &&
+        /password_vault_key/.test(message)
+      ) {
+        const gap = "postfix-relay: config is missing proxmox.lxc.password_vault_key";
+        if (!configGaps.includes(gap)) configGaps.push(gap);
+        return;
+      }
+      limits.push(`${row.clump} ${row.exportName} threw: ${message}`);
       return;
     }
     if (result && typeof result.then === "function") {
@@ -608,9 +654,9 @@ async function applyHelperRow(ctx, row, data, configFile, clumpDir, publicRoot, 
     return;
   }
 
-  const targets = deployments.length > 0 ? deployments : [null];
+  const targets = helperTargets(data);
   for (const dep of targets) {
-    const enabled = dep ? deploymentEnabled(dep) : packageEnabled;
+    const enabled = dep && deploymentsOf(data).length > 0 ? deploymentEnabled(dep) : packageEnabled;
     const sid = dep && typeof dep.system_id === "string" ? dep.system_id.trim() : "";
     const letter =
       dep && typeof dep.instance === "string" && dep.instance.trim()
@@ -711,6 +757,8 @@ export async function collectSecretReferences(opts) {
   const packagesWithoutConfig = [];
   /** @type {string[]} */
   const unlisted = [];
+  /** @type {string[]} */
+  const configGaps = [];
   const moduleCache = new Map();
 
   const manifests = discoverAllClumpManifests(publicRoot, env);
@@ -800,6 +848,7 @@ export async function collectSecretReferences(opts) {
         limits,
         unimportedModules,
         moduleCache,
+        configGaps,
       );
     }
   }
@@ -828,6 +877,7 @@ export async function collectSecretReferences(opts) {
     limits,
     unimportedModules,
     packagesWithoutConfig,
+    configGaps,
   };
 }
 
@@ -883,16 +933,27 @@ export function classifySecretReferences(references, inspected) {
   /** @type {Array<{ key: string; refs: SecretReference[]; reason: string }>} */
   const missingRequired = [];
   /** @type {Array<{ key: string; refs: SecretReference[]; reason: string }>} */
-  const missingOther = [];
+  const missingConfig = [];
+  /** @type {Array<{ key: string; refs: SecretReference[]; reason: string }>} */
+  const missingOptional = [];
+  /** @type {Array<{ key: string; refs: SecretReference[]; reason: string }>} */
+  const missingUnclassified = [];
 
   for (const [key, refs] of [...grouped.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const row = byKey.get(key);
     const demoted = refs.some((r) => r.demotesRequired);
     const requiredRefs = refs.filter((r) => r.need === "required");
     const required = requiredRefs.length > 0 && !demoted;
+    const configRefs = refs.filter((r) => r.source === "config" && r.need !== "optional");
+    const optionalRefs = refs.filter((r) => r.need === "optional" || r.demotesRequired);
+    const group = required ? "required" : configRefs.length > 0 ? "config" : optionalRefs.length > 0 ? "optional" : "unclassified";
     const reason = required
       ? requiredRefs.map((r) => r.reason).filter(Boolean)[0] || "required reference"
-      : refs.map((r) => r.reason).filter(Boolean)[0] || "optional or undecided";
+      : group === "config"
+        ? configRefs.map((r) => r.reason).filter(Boolean)[0] || "config names this vault key"
+        : group === "optional"
+          ? optionalRefs.map((r) => r.reason).filter(Boolean)[0] || "known optional"
+          : refs.map((r) => r.reason).filter(Boolean)[0] || "literal or unclassified helper";
     const ok =
       row &&
       (row.status === "field" || row.status === "name" || row.status === "local") &&
@@ -905,18 +966,29 @@ export function classifySecretReferences(references, inspected) {
     if (row?.status === "ambiguous") statusReason = "ambiguous";
     else if (row?.empty) statusReason = "empty";
     const entry = { key, refs, reason: `${statusReason}; ${reason}` };
-    if (required) missingRequired.push(entry);
-    else missingOther.push(entry);
+    if (group === "required") missingRequired.push(entry);
+    else if (group === "config") missingConfig.push(entry);
+    else if (group === "optional") missingOptional.push(entry);
+    else missingUnclassified.push(entry);
   }
 
-  return { found, missingRequired, missingOther };
+  return {
+    found,
+    missingRequired,
+    missingConfig,
+    missingOptional,
+    missingUnclassified,
+    missingOther: [...missingConfig, ...missingOptional, ...missingUnclassified],
+  };
 }
 
 /**
  * @param {{
  *   found: unknown[];
  *   missingRequired: unknown[];
- *   missingOther: unknown[];
+ *   missingConfig: unknown[];
+ *   missingOptional: unknown[];
+ *   missingUnclassified: unknown[];
  *   unimportedModules: string[];
  *   packagesWithoutConfig: string[];
  * }} counts
@@ -924,11 +996,20 @@ export function classifySecretReferences(references, inspected) {
 export function formatReferencesSummary(counts) {
   return (
     `references: missing required ${counts.missingRequired.length}, ` +
-    `missing optional or undecided ${counts.missingOther.length}, ` +
+    `missing config vault keys ${counts.missingConfig.length}, ` +
+    `missing optional ${counts.missingOptional.length}, ` +
+    `missing literal or unclassified ${counts.missingUnclassified.length}, ` +
     `found ${counts.found.length}, ` +
     `unimported modules ${counts.unimportedModules.length}, ` +
     `packages without config ${counts.packagesWithoutConfig.length}`
   );
+}
+
+/**
+ * @param {number} count
+ */
+export function formatConfigVaultKeyNotice(count) {
+  return `${count} config vault-key(s) are missing; a person should look at them.`;
 }
 
 /**

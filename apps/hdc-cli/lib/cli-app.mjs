@@ -49,6 +49,7 @@ import {
 import {
   classifySecretReferences,
   collectSecretReferences,
+  formatConfigVaultKeyNotice,
   formatReferencesSummary,
 } from "./secrets-references.mjs";
 import {
@@ -565,6 +566,9 @@ Warnings name items with a hidden ENV_NAME, a spaced ENV_NAME value, or two ENV_
 Secret values are never printed.
 
   --json    Print the same listing as JSON.
+  --verbose With --check --references, print file, field, and reason for
+            optional and unclassified missing keys. Default output lists
+            those keys by name only.
   --check   Read-only resolution report: field, name, missing, or ambiguous.
             Optional ENV_NAME arguments limit the check. Default keys are the
             Vaultwarden keys plus local non-bootstrap keys. Exit 1 if any key is
@@ -585,11 +589,16 @@ Secret values are never printed.
   --references
             With --check, collect key names from hdc-clumps string literals,
             *_vault_key fields in resolved configs (including $hdc.include), and
-            the references helper table. Reports missing but required, then
-            missing and optional or undecided, then found, with file and field.
-            Exit 1 only when a required key for an enabled deployment is missing,
-            ambiguous, or empty. A config that fails to load is an error.
-            Packages with no config and modules that fail to import are counted.
+            the references helper table. Reports missing required keys, then
+            missing vault-key fields named by an enabled config, then known
+            optional keys, then literals and unclassified helpers, then found.
+            Required and config vault-key groups print file, field, and reason.
+            Optional and unclassified groups print counts and names unless
+            --verbose or --json. Exit 1 only when a required key for an enabled
+            deployment is missing, ambiguous, or empty. A missing config
+            vault-key does not change the exit code. A config that fails to
+            load is an error. Packages with no config and modules that fail to
+            import are counted.
 
 Vaultwarden baseline and references checks do not fall back to the local vault.
 If Vaultwarden cannot be read, the command fails. Local bootstrap keys are labeled
@@ -985,6 +994,7 @@ async function cmdSecretsExport(deps, sub, rest) {
 function parseSecretsListArgv(rest) {
   const parsed = {
     json: false,
+    verbose: false,
     check: false,
     references: false,
     force: false,
@@ -995,6 +1005,7 @@ function parseSecretsListArgv(rest) {
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (arg === "--json") parsed.json = true;
+    else if (arg === "--verbose") parsed.verbose = true;
     else if (arg === "--check") parsed.check = true;
     else if (arg === "--references") parsed.references = true;
     else if (arg === "--force") parsed.force = true;
@@ -1018,7 +1029,7 @@ function parseSecretsListArgv(rest) {
 /**
  * @param {CliDeps} deps
  * @param {ReturnType<typeof createVaultAccess>} access
- * @param {{ json: boolean; baseline: string | null; references: boolean }} opts
+ * @param {{ json: boolean; verbose: boolean; baseline: string | null; references: boolean }} opts
  */
 async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
   /** @type {import("./secrets-references.mjs").SecretReference[]} */
@@ -1033,6 +1044,8 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
   let unimportedModules = [];
   /** @type {string[]} */
   let packagesWithoutConfig = [];
+  /** @type {string[]} */
+  let configGaps = [];
   if (opts.references) {
     try {
       const collected = await collectSecretReferences({
@@ -1045,6 +1058,7 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
       limits = collected.limits;
       unimportedModules = collected.unimportedModules;
       packagesWithoutConfig = collected.packagesWithoutConfig;
+      configGaps = collected.configGaps ?? [];
     } catch (e) {
       die(deps, `secrets list --check --references: ${/** @type {Error} */ (e).message}`);
     }
@@ -1118,18 +1132,23 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
                 summary: formatReferencesSummary({
                   found: classified.found,
                   missingRequired: classified.missingRequired,
-                  missingOther: classified.missingOther,
+                  missingConfig: classified.missingConfig,
+                  missingOptional: classified.missingOptional,
+                  missingUnclassified: classified.missingUnclassified,
                   unimportedModules,
                   packagesWithoutConfig,
                 }),
                 found: classified.found.map(publicReferenceGroup),
                 missing_required: classified.missingRequired.map(publicReferenceGroup),
-                missing_optional_or_undecided: classified.missingOther.map(publicReferenceGroup),
+                missing_config_vault_keys: classified.missingConfig.map(publicReferenceGroup),
+                missing_optional: classified.missingOptional.map(publicReferenceGroup),
+                missing_literal_or_unclassified: classified.missingUnclassified.map(publicReferenceGroup),
                 plaintext_secret_fields: plaintext,
                 errors: referenceErrors,
                 limits,
                 unimported_modules: unimportedModules,
                 packages_without_config: packagesWithoutConfig,
+                config_gaps: configGaps,
               }
             : null,
         },
@@ -1143,7 +1162,9 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
         formatReferencesSummary({
           found: classified.found,
           missingRequired: classified.missingRequired,
-          missingOther: classified.missingOther,
+          missingConfig: classified.missingConfig,
+          missingOptional: classified.missingOptional,
+          missingUnclassified: classified.missingUnclassified,
           unimportedModules,
           packagesWithoutConfig,
         }),
@@ -1156,6 +1177,7 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
           `packages without config (${packagesWithoutConfig.length}): ${packagesWithoutConfig.join(", ")}`,
         );
       }
+      for (const gap of configGaps) deps.log(gap);
     }
     if (baselineReport) {
       deps.log("baseline:");
@@ -1173,9 +1195,24 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
       printReferenceGroup(deps, "missing but required", classified.missingRequired);
       printReferenceGroup(
         deps,
-        "missing and optional or could not be decided",
-        classified.missingOther,
+        "missing config vault keys named by an enabled deployment",
+        classified.missingConfig,
       );
+      if (opts.verbose) {
+        printReferenceGroup(deps, "missing and known optional", classified.missingOptional);
+        printReferenceGroup(
+          deps,
+          "missing and only a literal or unclassified helper",
+          classified.missingUnclassified,
+        );
+      } else {
+        printReferenceNames(deps, "missing and known optional", classified.missingOptional);
+        printReferenceNames(
+          deps,
+          "missing and only a literal or unclassified helper",
+          classified.missingUnclassified,
+        );
+      }
       printReferenceGroup(deps, "found", classified.found);
       deps.log("plaintext secret fields (value not shown):");
       if (plaintext.length === 0) deps.log("(none)");
@@ -1186,6 +1223,7 @@ async function runSecretsBaselineOrReferencesCheck(deps, access, opts) {
         deps.log("config errors:");
         for (const err of referenceErrors) deps.log(err);
       }
+      deps.log(formatConfigVaultKeyNotice(classified.missingConfig.length));
     }
   }
 
@@ -1249,6 +1287,20 @@ function publicReferenceGroup(group) {
       source: ref.source,
     })),
   };
+}
+
+/**
+ * @param {CliDeps} deps
+ * @param {string} title
+ * @param {Array<{ key: string; refs: Array<{ file: string; field: string }>; store?: string; reason?: string }>} rows
+ */
+function printReferenceNames(deps, title, rows) {
+  deps.log(`${title} (${rows.length}):`);
+  if (rows.length === 0) {
+    deps.log("(none)");
+    return;
+  }
+  deps.log(rows.map((row) => row.key).join(", "));
 }
 
 /**
@@ -1337,7 +1389,7 @@ async function cmdSecrets(deps, argv) {
     } catch (e) {
       die(deps, `secrets list: ${/** @type {Error} */ (e).message}`);
     }
-    const { json, check, keys, writeBaseline, baseline, references, force } = parsed;
+    const { json, verbose, check, keys, writeBaseline, baseline, references, force } = parsed;
     if (keys.length > 0 && !check) {
       die(deps, "secrets list: key arguments require --check");
     }
@@ -1387,6 +1439,7 @@ async function cmdSecrets(deps, argv) {
     if (check && (baseline || references)) {
       await runSecretsBaselineOrReferencesCheck(deps, access, {
         json,
+        verbose,
         baseline,
         references,
       });

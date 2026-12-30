@@ -477,9 +477,10 @@ describe("secrets baseline and references check", () => {
     const { deps, capture } = makeDeps();
     expect(await runCli(["secrets", "list", "--check", "--references"], deps)).toBe(0);
     const out = outputOf(capture);
-    expect(out).toContain("missing and optional or could not be decided:");
+    expect(out).toContain("missing config vault keys named by an enabled deployment:");
     expect(out).toContain("HDC_CONFIG_ONLY_KEY");
     expect(out).toContain("password_vault_key");
+    expect(out).toMatch(/config vault-key\(s\) are missing; a person should look at them/);
     expect(out).toContain("plaintext secret fields");
     expect(out).toContain("password");
     expect(out).toContain("references: missing required");
@@ -539,6 +540,10 @@ describe("secrets baseline and references check", () => {
     for (const row of classified.missingRequired) {
       expect(row.reason.trim().length).toBeGreaterThan(0);
     }
+    expect(classified.missingConfig.some((row) => row.key === "HDC_BIND_TSIG_KEY")).toBe(true);
+    expect(collected.configGaps).toContain(
+      "postfix-relay: config is missing proxmox.lxc.password_vault_key",
+    );
     const hdcUser = collected.references.filter((ref) => ref.key.startsWith("HDC_USER_HDC_PASSWORD_"));
     expect(hdcUser.length).toBeGreaterThan(0);
     expect(hdcUser.every((ref) => ref.need !== "required" || ref.demotesRequired)).toBe(true);
@@ -577,11 +582,61 @@ describe("secrets baseline and references check", () => {
       }),
     );
     const { deps, capture } = makeDeps();
-    expect(await runCli(["secrets", "list", "--check", "--references"], deps)).toBe(0);
+    expect(await runCli(["secrets", "list", "--check", "--references", "--verbose"], deps)).toBe(0);
     const out = outputOf(capture);
-    expect(out).toContain("missing and optional or could not be decided:");
+    expect(out).toContain("missing and known optional");
     expect(out).toContain("HDC_OPTIONAL_MISSING");
     expect(out).toContain("deployments");
     assertNoSecrets(out);
+  });
+
+  it("marks a required helper required when the config has no deployments array", async () => {
+    const clumpsRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "hdc-clumps");
+    if (!existsSync(clumpsRoot)) return;
+    const scratch = join(root, "yacy-private");
+    const dest = join(scratch, "clumps", "services", "yacy");
+    mkdirSync(dest, { recursive: true });
+    writeFileSync(
+      join(dest, "config.json"),
+      JSON.stringify({
+        defaults: { yacy: { admin_password_vault_key: "HDC_YACY_ADMIN_PASSWORD" } },
+      }),
+    );
+    const collected = await collectSecretReferences({
+      publicRoot: join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".."),
+      env: { ...process.env, HDC_CLUMPS_ROOT: clumpsRoot, HDC_PRIVATE_ROOT: scratch },
+    });
+    const refs = collected.references.filter(
+      (ref) => ref.key === "HDC_YACY_ADMIN_PASSWORD" && ref.source === "helper",
+    );
+    expect(refs.length).toBeGreaterThan(0);
+    expect(refs.every((ref) => ref.need === "required")).toBe(true);
+    expect(refs.some((ref) => /deployment is disabled/.test(ref.reason))).toBe(false);
+  });
+
+  it("marks a required helper optional when every deployment is disabled", async () => {
+    const clumpsRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "hdc-clumps");
+    if (!existsSync(clumpsRoot)) return;
+    const scratch = join(root, "yacy-private-disabled");
+    const dest = join(scratch, "clumps", "services", "yacy");
+    mkdirSync(dest, { recursive: true });
+    writeFileSync(
+      join(dest, "config.json"),
+      JSON.stringify({
+        deployments: [
+          { enabled: false, system_id: "yacy-a", yacy: {} },
+          { enabled: false, system_id: "yacy-b", yacy: {} },
+        ],
+      }),
+    );
+    const collected = await collectSecretReferences({
+      publicRoot: join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".."),
+      env: { ...process.env, HDC_CLUMPS_ROOT: clumpsRoot, HDC_PRIVATE_ROOT: scratch },
+    });
+    const refs = collected.references.filter(
+      (ref) => ref.key === "HDC_YACY_ADMIN_PASSWORD" && ref.source === "helper",
+    );
+    expect(refs.length).toBeGreaterThan(0);
+    expect(refs.every((ref) => ref.need === "optional")).toBe(true);
   });
 });
