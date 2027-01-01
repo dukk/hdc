@@ -1447,8 +1447,10 @@ Example: `hdc run infrastructure cloudflare-workers deploy -- --worker waitlist-
 
 | Verb | Summary |
 | --- | --- |
-| `query` | DSM version, volume `df`, `/proc/mdstat` RAID, disk enum, Docker/Container Manager status over SSH; JSON on stdout |
-| `maintain` | Bootstrap SSH keys, ensure Container Manager/Docker (`synopkg` install/start when missing), `synoupgrade`, `synopkg upgradeall`; one NAS at a time; markdown report |
+| `query` | DSM version, volume `df`, `/proc/mdstat` RAID, disk enum, Docker/Container Manager status over SSH; JSON on stdout. `--users` lists DSM users, groups, and shares |
+| `maintain` | Bootstrap SSH keys, ensure Container Manager/Docker (`synopkg` install/start when missing), `synoupgrade`, `synopkg upgradeall`; one NAS at a time; markdown report. `--only users` or `--only shares` creates missing users and shares from `users[]` / `shares[]` and does not delete or disable them |
+
+Deployment or `defaults` may set `users[]`, `shares[]`, `user_home`, and `password_policy`. Each user needs `name` and `password_vault_key` (for example `HDC_SYNOLOGY_USER_DYLAN_PASSWORD`). Share and folder `access` is `ro` or `rw`. An empty share `volume` uses the Media share volume. NFS client examples use documentation addresses such as `192.0.2.70`.
 
 **Docker library (for other packages):** Import from `clumps/infrastructure/synology-nas/lib/` — `ensureSynologyDocker`, `deployComposeStack`, `createSynologyExecContext`, `createSynologyDockerHostProvisioner` (`backendId: synology-docker`). Default compose root: `/volume1/docker` (`defaults.docker.compose_base_dir` in config). Maintain runs docker ensure when `maintain.docker_ensure` is true (default). `synopkg install` may require Package Center EULA on some DSM builds; install manually if unattended install fails.
 
