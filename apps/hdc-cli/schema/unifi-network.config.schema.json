@@ -95,6 +95,58 @@
           "description": "When true, maintain sets UniFi client name to the matching inventory system id. Skip with --skip-client-aliases."
         }
       }
+    },
+    "protected_clients": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Client MACs that switch-port maintain must not move.",
+      "items": {
+        "type": "string",
+        "pattern": "^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$"
+      }
+    },
+    "switch_ports": {
+      "type": "array",
+      "description": "Access ports whose native network maintain may set.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["device", "port", "native_network"],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "Switch _id (24 lowercase hex) or MAC.",
+            "anyOf": [
+              { "pattern": "^[0-9a-f]{24}$" },
+              { "pattern": "^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$" }
+            ]
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based switch port index."
+          },
+          "native_network": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Classic networkconf _id, or a unique legacy_id or external_id."
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "allow_convert_trunk": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, maintain may convert a custom trunk, voice VLAN, or manual tagged port to access."
+          },
+          "allow_empty_port": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, maintain may set the native network on a port with no connected client."
+          }
+        }
+      }
     }
   }
 }
