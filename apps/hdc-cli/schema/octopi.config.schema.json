@@ -39,16 +39,22 @@
         "wifi": { "$ref": "#/$defs/wifi" }
       },
       "if": { "properties": { "type": { "const": "wifi" } }, "required": ["type"] },
-      "then": { "required": ["wifi"] },
-      "else": { "not": { "required": ["wifi"] } }
+      "then": {
+        "required": ["wifi"],
+        "properties": { "name": { "const": "wlan0" } }
+      },
+      "else": {
+        "not": { "required": ["wifi"] },
+        "properties": { "name": { "const": "eth0" } }
+      }
     },
     "ssh": {
       "type": "object",
       "additionalProperties": false,
       "required": ["user", "key_path"],
       "properties": {
-        "user": { "type": "string", "minLength": 1 },
-        "key_path": { "type": "string", "minLength": 1 }
+        "user": { "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$" },
+        "key_path": { "type": "string", "minLength": 5, "pattern": "\\.pub$" }
       }
     },
     "image": {
@@ -64,11 +70,13 @@
     "flash": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["expected_model", "expected_size_bytes"],
       "properties": {
         "expected_serial": { "type": "string" },
         "expected_model": { "type": "string", "minLength": 1 },
         "expected_size_bytes": { "type": "integer", "minimum": 1 },
-        "size_tolerance_bytes": { "type": "integer", "minimum": 0 }
+        "size_tolerance_bytes": { "type": "integer", "minimum": 0 },
+        "pi_password_vault_key": { "$ref": "#/$defs/vault_key" }
       }
     },
     "volume": {
@@ -142,7 +150,7 @@
     "deployment": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["system_id", "hostname", "host", "ssh", "interfaces", "timezone", "octoprint"],
+      "required": ["system_id", "hostname", "host", "ssh", "interfaces", "timezone", "flash", "octoprint"],
       "properties": {
         "system_id": { "type": "string", "minLength": 1 },
         "hostname": { "type": "string", "minLength": 1 },
@@ -151,7 +159,11 @@
           "minLength": 1,
           "description": "IP or DNS name used for SSH and the OctoPrint API."
         },
-        "dns_name": { "type": "string", "minLength": 1 },
+        "dns_name": {
+          "type": "string",
+          "pattern": "^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$",
+          "description": "Optional fully qualified DNS name."
+        },
         "ssh": { "$ref": "#/$defs/ssh" },
         "interfaces": {
           "type": "array",

@@ -88,6 +88,16 @@ describe("octopi config schema", () => {
       country: "US",
     };
     expect(validate(vaultSsid)).toBe(true);
+
+    const withEthernet = exampleConfig();
+    withEthernet.deployments[0].interfaces.push({ name: "eth0", type: "ethernet" });
+    withEthernet.deployments[0].flash.pi_password_vault_key = "HDC_OCTOPI_MK3_PI_PASSWORD";
+    withEthernet.deployments[0].flash.expected_serial = "";
+    expect(validate(withEthernet)).toBe(true);
+
+    const withoutDns = exampleConfig();
+    delete withoutDns.deployments[0].dns_name;
+    expect(validate(withoutDns)).toBe(true);
   });
 
   it("rejects both Wi-Fi identity fields, a bad vault key, a bad country, and an unknown key", () => {
@@ -112,5 +122,45 @@ describe("octopi config schema", () => {
     const unknown = exampleConfig();
     unknown.deployments[0].octoprint.nickname = "printer";
     expect(validate(unknown)).toBe(false);
+  });
+
+  it("rejects a non-FQDN dns_name, the wrong interface name, a bad SSH user or key, and a missing flash identity", () => {
+    const validate = compileConfig();
+
+    const badDns = exampleConfig();
+    badDns.deployments[0].dns_name = "octopi-mk3";
+    expect(validate(badDns)).toBe(false);
+
+    const badWifiName = exampleConfig();
+    badWifiName.deployments[0].interfaces[0].name = "wlan1";
+    expect(validate(badWifiName)).toBe(false);
+
+    const badEthernet = exampleConfig();
+    badEthernet.deployments[0].interfaces.push({ name: "eth1", type: "ethernet" });
+    expect(validate(badEthernet)).toBe(false);
+
+    const badUser = exampleConfig();
+    badUser.deployments[0].ssh.user = "Octopi";
+    expect(validate(badUser)).toBe(false);
+
+    const badKeyPath = exampleConfig();
+    badKeyPath.deployments[0].ssh.key_path = "%USERPROFILE%\\.ssh\\id_ed25519";
+    expect(validate(badKeyPath)).toBe(false);
+
+    const missingFlash = exampleConfig();
+    delete missingFlash.deployments[0].flash;
+    expect(validate(missingFlash)).toBe(false);
+
+    const missingModel = exampleConfig();
+    delete missingModel.deployments[0].flash.expected_model;
+    expect(validate(missingModel)).toBe(false);
+
+    const missingSize = exampleConfig();
+    delete missingSize.deployments[0].flash.expected_size_bytes;
+    expect(validate(missingSize)).toBe(false);
+
+    const badPiKey = exampleConfig();
+    badPiKey.deployments[0].flash.pi_password_vault_key = "octopi-pi-password";
+    expect(validate(badPiKey)).toBe(false);
   });
 });
