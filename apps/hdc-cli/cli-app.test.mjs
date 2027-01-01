@@ -291,6 +291,45 @@ describe("runCli", () => {
     expect(existsSync(join(root, "inventory/manual/targets/tgt.json"))).toBe(false);
   });
 
+  it("run flash dispatches to the clump flash script and forwards args", async () => {
+    root = mkdtempSync(join(tmpdir(), "hdc-cli-"));
+    writeTree(root, {
+      "clumps/services/octopi/manifest.json": JSON.stringify({
+        id: "octopi",
+        verbs: { flash: { script: "run.mjs" } },
+      }),
+      "clumps/services/octopi/flash/run.mjs": "process.exit(0)\n",
+    });
+    const capture = { logLines: [], errorLines: [], warnLines: [], stdoutChunks: [] };
+    const spawnMock = vi.fn().mockReturnValue({ status: 0, stdout: "" });
+    const deps = createMemoryCliDeps({
+      root,
+      capture,
+      spawnSync: spawnMock,
+    });
+
+    expect(await runCli(["help"], deps)).toBe(0);
+    expect(capture.logLines.join("\n")).toContain("flash");
+
+    expect(await runCli(["run", "service", "octopi", "flash", "--", "--dry-run"], deps)).toBe(0);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const [exe, args, opts] = spawnMock.mock.calls[0];
+    expect(exe).toBe(process.execPath);
+    expect(args[0]).toBe(join(root, "clumps/services/octopi/flash/run.mjs"));
+    expect(args.slice(1)).toEqual(["--dry-run"]);
+    expect(opts.cwd).toBe(join(root, "clumps/services/octopi/flash"));
+
+    writeTree(root, {
+      "clumps/services/plain/manifest.json": JSON.stringify({
+        id: "plain",
+        verbs: { query: { script: "run.mjs" } },
+      }),
+      "clumps/services/plain/query/run.mjs": "process.exit(0)\n",
+    });
+    expect(await runCli(["run", "service", "plain", "flash"], deps)).toBe(1);
+    expect(capture.errorLines.join("\n")).toContain("has no flash script");
+  });
+
   it("run health relays stdout like query", async () => {
     root = mkdtempSync(join(tmpdir(), "hdc-cli-"));
     writeTree(root, {

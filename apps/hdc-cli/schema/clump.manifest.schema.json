@@ -88,7 +88,7 @@
         "title": { "type": "string", "minLength": 1 },
         "verb": {
           "type": "string",
-          "enum": ["deploy", "maintain", "query", "health", "teardown"]
+          "enum": ["deploy", "maintain", "query", "health", "teardown", "flash"]
         },
         "invoke": {
           "type": "string",
