@@ -69,7 +69,7 @@ Commands from [`apps/hdc-cli/lib/cli-app.mjs`](apps/hdc-cli/lib/cli-app.mjs):
 | `clumps list [--reference]` | Active and reference clump repos, sync status |
 | `clumps sync [--repo <id>] [--ref <branch\|tag\|sha>] [--persist\|--no-persist] [--dry-run]` | Clone or pull clump repos; `--ref` persists the pin to hdc-private by default |
 | `clumps init` | Bootstrap default hdc-clumps cache |
-| `run <tier> <clump> <verb> [-- <args>]` | Run a package script (`deploy`, `maintain`, `query`, `health`, `teardown`); tier: `client`, `infrastructure`, or `service` |
+| `run <tier> <clump> <verb> [-- <args>]` | Run a package script (`deploy`, `maintain`, `query`, `health`, `teardown`, `flash`); tier: `client`, `infrastructure`, or `service` |
 | `run <tier> <clump> <platform> <verb> [-- <args>]` | When manifest lists `platforms` (legacy platform-routed layout) |
 | `secrets path \| init \| change-passphrase \| set \| list \| get \| dump \| delete` | Encrypted vault for `HDC_*` secrets; `get`/`dump` write plaintext to files (unlock required) |
 | `users bootstrap-hdc [--dry-run] [--sidecar <path> …]` | Ensure local `hdc` Linux user on bootstrap hosts |

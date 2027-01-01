@@ -197,6 +197,23 @@ describe("manifests", () => {
     expect(verbSpec(m, "query")).toEqual({ script: "run.mjs" });
   });
 
+  it("resolveRunInvocation accepts flash verb", () => {
+    root = mkdtempSync(join(tmpdir(), "hdc-manifests-"));
+    writeTree(root, {
+      "services/octopi/manifest.json": JSON.stringify({
+        id: "octopi",
+        verbs: {
+          flash: { script: "run.mjs" },
+        },
+      }),
+    });
+    const m = discoverManifests(root)[0];
+    const inv = resolveRunInvocation(["octopi", "flash"], m);
+    expect(inv.error).toBeUndefined();
+    expect(inv.verb).toBe("flash");
+    expect(verbSpec(m, "flash")?.script).toBe("run.mjs");
+  });
+
   it("resolveRunInvocation accepts health verb", () => {
     root = mkdtempSync(join(tmpdir(), "hdc-manifests-"));
     writeTree(root, {

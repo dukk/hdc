@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { clumpsDir as legacyClumpsDir } from "./paths.mjs";
 import { discoverAllManifests, loadClumpsReposConfig, resolveClumpRoots } from "./lib/clump-repos.mjs";
 
-export const VERBS = ["deploy", "maintain", "query", "health", "teardown"];
+export const VERBS = ["deploy", "maintain", "query", "health", "teardown", "flash"];
 
 /** CLI tier tokens for `hdc run <tier> <clump> <verb>`. */
 export const RUN_TIERS = ["client", "infrastructure", "service"];
