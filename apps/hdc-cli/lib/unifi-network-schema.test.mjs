@@ -42,6 +42,23 @@ describe("unifi-network switch port schema", () => {
     expect(validate({ ...baseConfig(), ...switchPortExample })).toBe(true);
   });
 
+  it("accepts a legacy network id and the optional port flags", () => {
+    const validate = compileConfig();
+    expect(
+      validate({
+        ...baseConfig(),
+        switch_ports: [
+          {
+            ...switchPortExample.switch_ports[0],
+            native_network: "lan-example",
+            allow_convert_trunk: true,
+            allow_empty_port: false,
+          },
+        ],
+      }),
+    ).toBe(true);
+  });
+
   it("rejects port 0, a bad MAC, a missing native network, and an unknown key", () => {
     const validate = compileConfig();
     const withPort = (port) => ({
@@ -60,6 +77,9 @@ describe("unifi-network switch port schema", () => {
     const missingNative = withPort({});
     delete missingNative.switch_ports[0].native_network;
     expect(validate(missingNative)).toBe(false);
+    expect(validate(withPort({ native_network: "" }))).toBe(false);
+    expect(validate(withPort({ allow_convert_trunk: "yes" }))).toBe(false);
+    expect(validate(withPort({ allow_empty_port: 1 }))).toBe(false);
     expect(validate(withPort({ uplink: true }))).toBe(false);
   });
 });

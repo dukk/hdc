@@ -128,12 +128,22 @@
           },
           "native_network": {
             "type": "string",
-            "pattern": "^[0-9a-f]{24}$",
-            "description": "Classic networkconf _id."
+            "minLength": 1,
+            "description": "Classic networkconf _id, or a unique legacy_id or external_id."
           },
           "name": {
             "type": "string",
             "maxLength": 64
+          },
+          "allow_convert_trunk": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, maintain may convert a custom trunk, voice VLAN, or manual tagged port to access."
+          },
+          "allow_empty_port": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, maintain may set the native network on a port with no connected client."
           }
         }
       }
