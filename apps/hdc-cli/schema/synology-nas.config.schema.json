@@ -5,6 +5,145 @@
   "type": "object",
   "additionalProperties": true,
   "required": ["schema_version", "deployments"],
+  "$defs": {
+    "access": {
+      "type": "string",
+      "enum": ["ro", "rw"]
+    },
+    "user_share": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["share", "access"],
+      "properties": {
+        "share": { "type": "string", "minLength": 1 },
+        "access": { "$ref": "#/$defs/access" }
+      }
+    },
+    "user_folder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "access"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/volume[0-9]+/.+",
+          "not": { "pattern": "\\.\\." },
+          "description": "Absolute path under /volumeN/. Paths containing .. are rejected."
+        },
+        "access": { "$ref": "#/$defs/access" }
+      }
+    },
+    "user": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "password_vault_key"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "pattern": "^(?:[Aa][Dd][Mm][Ii][Nn]|[Rr][Oo][Oo][Tt]|[Gg][Uu][Ee][Ss][Tt])$"
+          },
+          "description": "DSM user name. admin, root, and guest are rejected case-insensitively."
+        },
+        "password_vault_key": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        },
+        "email": { "type": "string" },
+        "description": { "type": "string" },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "not": { "pattern": "^[Aa][Dd][Mm][Ii][Nn][Ii][Ss][Tt][Rr][Aa][Tt][Oo][Rr][Ss]$" },
+            "description": "Group name. administrators is rejected case-insensitively."
+          }
+        },
+        "home": { "type": "boolean" },
+        "must_change_password": { "type": "boolean" },
+        "shares": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/user_share" }
+        },
+        "folders": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/user_folder" }
+        }
+      }
+    },
+    "nfs_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client"],
+      "properties": {
+        "client": { "type": "string", "minLength": 1 },
+        "access": {
+          "type": "string",
+          "enum": ["ro", "rw"],
+          "default": "rw"
+        },
+        "squash": {
+          "type": "string",
+          "enum": ["no_mapping", "root_squash", "all_squash"],
+          "default": "root_squash"
+        },
+        "security": {
+          "type": "string",
+          "enum": ["sys"],
+          "default": "sys"
+        }
+      }
+    },
+    "share": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "volume": {
+          "type": "string",
+          "pattern": "^(/?volume[0-9]+)?$",
+          "description": "Volume name such as volume1 or /volume1. Empty means detect the Media share volume."
+        },
+        "description": { "type": "string" },
+        "nfs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nfs_rule" }
+        }
+      }
+    },
+    "user_home": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "location": {
+          "type": "string",
+          "pattern": "^/?volume[0-9]+$"
+        }
+      }
+    },
+    "password_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "force_change_after_admin_reset": { "type": "boolean" }
+      }
+    },
+    "users_shares": {
+      "users": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/user" }
+      },
+      "shares": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/share" }
+      },
+      "user_home": { "$ref": "#/$defs/user_home" },
+      "password_policy": { "$ref": "#/$defs/password_policy" }
+    }
+  },
   "properties": {
     "schema_version": { "type": "integer", "minimum": 1 },
     "defaults": {
@@ -37,7 +176,11 @@
           "properties": {
             "compose_base_dir": { "type": "string" }
           }
-        }
+        },
+        "users": { "$ref": "#/$defs/users_shares/users" },
+        "shares": { "$ref": "#/$defs/users_shares/shares" },
+        "user_home": { "$ref": "#/$defs/users_shares/user_home" },
+        "password_policy": { "$ref": "#/$defs/users_shares/password_policy" }
       }
     },
     "deployments": {
@@ -64,7 +207,11 @@
             "properties": {
               "compose_base_dir": { "type": "string" }
             }
-          }
+          },
+          "users": { "$ref": "#/$defs/users_shares/users" },
+          "shares": { "$ref": "#/$defs/users_shares/shares" },
+          "user_home": { "$ref": "#/$defs/users_shares/user_home" },
+          "password_policy": { "$ref": "#/$defs/users_shares/password_policy" }
         }
       }
     }
